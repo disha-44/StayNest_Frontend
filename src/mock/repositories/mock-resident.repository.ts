@@ -6,34 +6,440 @@ import {
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
 import { getAllowedResidentTransitions } from "@/lib/validations/resident";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
+import { MOCK_PROPERTIES, MOCK_SESSIONS } from "@/mock/data/seed";
 import {
   getPropertyRoomCategoryOptions,
   hydrateRuntimeStore,
+  persistRuntimeBookings,
+  persistRuntimeOnboardingRecords,
+  persistRuntimeResidentRequests,
   persistRuntimeResidents,
   persistRuntimeRooms,
   recalculateRoomAvailableCount,
   runtimeBookings,
+  runtimeOnboardingRecords,
+  runtimePayments,
+  runtimeResidentMoveOutRequests,
   runtimeResidents,
   runtimeRooms,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IResidentRepository } from "@/mock/repositories/interfaces";
 import { MockBookingRepository } from "@/mock/repositories/mock-booking.repository";
+import {
+  buildOnboardingPaymentSummary,
+  buildOnboardingSummaryItem,
+  evaluateOnboardingRoomAllocation,
+  findMissingCheckInChecklistLabels,
+  getOrCreateOnboardingRecord,
+} from "@/mock/repositories/onboarding-helpers";
 import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
+  CancelOwnerCheckoutInput,
+  CheckoutSettlementStatus,
+  CompleteOnboardingCheckInInput,
+  CompleteOwnerCheckoutInput,
   OnboardResidentFromBookingInput,
+  OwnerCheckInChecklistStateDto,
+  OwnerCheckoutChecklistStateDto,
+  OwnerCheckoutEligibilityDto,
+  OwnerCheckoutFilterStatus,
+  OwnerCheckoutFinancialSummaryDto,
+  OwnerCheckoutListResultDto,
+  OwnerCheckoutStatus,
+  OwnerCheckoutSummaryItemDto,
+  OwnerMoveOutCheckoutMetadataDto,
+  OwnerMoveOutRequestListResultDto,
+  OwnerOnboardingFilterStatus,
+  OwnerOnboardingListResultDto,
+  OwnerOnboardingRecordDto,
+  OwnerOnboardingSummaryItemDto,
+  OwnerRequestReviewFilterStatus,
   OwnerResidentDto,
   OwnerResidentListResultDto,
+  OwnerResidentMoveOutRequestViewDto,
   OwnerResidentQueryParams,
   OwnerResidentStatus,
   RecordResidentNoticeInput,
+  ResidentMoveOutRequestDto,
+  ReviewOwnerMoveOutRequestInput,
   RoomCatalogItemDto,
+  SaveOnboardingChecklistInput,
+  SaveOwnerCheckoutProgressInput,
   SaveOwnerResidentInput,
   TransitionResidentStatusInput,
+  UpdateOnboardingDocumentInput,
+  VerifyOnboardingAllocationInput,
+  VerifyOnboardingPaymentInput,
+  VerifyOnboardingResidentInput,
 } from "@/types/entities";
 
 const OPEN_ENDED_SENTINEL = "9999-12-31";
 const processedResidentMutations = new Map<string, OwnerResidentDto>();
+const processedMoveOutReviewMutations = new Map<
+  string,
+  OwnerResidentMoveOutRequestViewDto
+>();
+const processedCheckoutMutations = new Map<string, OwnerCheckoutSummaryItemDto>();
+const processedOnboardingCheckInMutations = new Map<
+  string,
+  OwnerOnboardingSummaryItemDto
+>();
+
+function upsertOnboardingRecord(
+  bookingId: string,
+  propertyId: string,
+): OwnerOnboardingRecordDto {
+  const booking = runtimeBookings.find(
+    (b) => b.id === bookingId && b.propertyId === propertyId,
+  )!;
+  const linkedResident = runtimeResidents.find(
+    (r) => r.sourceBookingId === booking.id && r.propertyId === propertyId,
+  );
+  let existing = runtimeOnboardingRecords.find(
+    (o) => o.bookingId === booking.id && o.propertyId === propertyId,
+  );
+  if (!existing) {
+    existing = getOrCreateOnboardingRecord(booking, linkedResident);
+    runtimeOnboardingRecords.unshift(existing);
+  }
+  return existing;
+}
+
+function createEmptyCheckoutChecklist(): OwnerCheckoutChecklistStateDto {
+  return {
+    identityAndBelongingsVerified: false,
+    roomAndBedInspected: false,
+    keysAccessReturned: false,
+    roomConditionRecorded: false,
+    roomConditionGrade: undefined,
+    outstandingDuesReviewed: false,
+    depositSettlementReviewed: false,
+    finalCheckoutConfirmed: false,
+  };
+}
+
+function normalizeCheckoutChecklist(
+  input: OwnerCheckoutChecklistStateDto,
+): OwnerCheckoutChecklistStateDto {
+  return {
+    identityAndBelongingsVerified: Boolean(input.identityAndBelongingsVerified),
+    roomAndBedInspected: Boolean(input.roomAndBedInspected),
+    keysAccessReturned: Boolean(input.keysAccessReturned),
+    roomConditionRecorded:
+      Boolean(input.roomConditionRecorded) && Boolean(input.roomConditionGrade),
+    roomConditionGrade: input.roomConditionGrade,
+    outstandingDuesReviewed: Boolean(input.outstandingDuesReviewed),
+    depositSettlementReviewed: Boolean(input.depositSettlementReviewed),
+    finalCheckoutConfirmed: Boolean(input.finalCheckoutConfirmed),
+  };
+}
+
+function countCheckoutChecklistCompleted(
+  checklist: OwnerCheckoutChecklistStateDto,
+): number {
+  let count = 0;
+  if (checklist.identityAndBelongingsVerified) count += 1;
+  if (checklist.roomAndBedInspected) count += 1;
+  if (checklist.keysAccessReturned) count += 1;
+  if (checklist.roomConditionRecorded && checklist.roomConditionGrade) count += 1;
+  if (checklist.outstandingDuesReviewed) count += 1;
+  if (checklist.depositSettlementReviewed) count += 1;
+  if (checklist.finalCheckoutConfirmed) count += 1;
+  return count;
+}
+
+function findIncompleteCheckoutChecklistLabels(
+  checklist: OwnerCheckoutChecklistStateDto,
+): string[] {
+  const missing: string[] = [];
+  if (!checklist.identityAndBelongingsVerified) {
+    missing.push("Resident identity and belongings verified");
+  }
+  if (!checklist.roomAndBedInspected) {
+    missing.push("Room and bed inspection completed");
+  }
+  if (!checklist.keysAccessReturned) {
+    missing.push("Keys / access items returned");
+  }
+  if (!checklist.roomConditionRecorded || !checklist.roomConditionGrade) {
+    missing.push("Room condition recorded");
+  }
+  if (!checklist.outstandingDuesReviewed) {
+    missing.push("Outstanding dues reviewed");
+  }
+  if (!checklist.depositSettlementReviewed) {
+    missing.push("Deposit settlement reviewed");
+  }
+  if (!checklist.finalCheckoutConfirmed) {
+    missing.push("Final checkout confirmation");
+  }
+  return missing;
+}
+
+function buildCheckoutFinancialSummary(
+  resident: OwnerResidentDto | undefined,
+): OwnerCheckoutFinancialSummaryDto {
+  if (!resident) {
+    return {
+      hasLinkedBooking: false,
+      recordedPaymentsTotal: 0,
+      recordedRefundsTotal: 0,
+      outstandingRentDue: 0,
+      settlementStatus: "MANUAL_REVIEW_REQUIRED",
+      settlementStatusLabel: "Manual review required",
+      incompleteDataReasons: ["Associated resident record is missing."],
+      requiresManualReview: true,
+      separationDisclaimer:
+        "Read-only settlement review derived from existing Finance & Booking records. Completing checkout does not create rent payments, issue refunds, or generate receipts.",
+    };
+  }
+
+  const linkedBooking = runtimeBookings.find(
+    (b) =>
+      b.propertyId === resident.propertyId &&
+      ((resident.sourceBookingId && b.id === resident.sourceBookingId) ||
+        (resident.sourceBookingReference &&
+          b.bookingReference === resident.sourceBookingReference)),
+  );
+
+  const matchingPayments = runtimePayments.filter(
+    (p) =>
+      p.propertyId === resident.propertyId &&
+      (p.residentId === resident.id ||
+        (linkedBooking && p.bookingId === linkedBooking.id)),
+  );
+
+  const recordedPaymentsTotal = matchingPayments
+    .filter((p) => (p.recordedStatus as string) === "RECORDED")
+    .reduce((sum, p) => sum + p.amount, 0);
+  const recordedRefundsTotal = matchingPayments
+    .filter((p) => (p.recordedStatus as string) === "REFUNDED")
+    .reduce((sum, p) => sum + p.amount, 0);
+
+  const securityDeposit =
+    resident.securityDeposit ?? linkedBooking?.pricing.securityDeposit;
+  const totalPayable = linkedBooking
+    ? Math.max(0, linkedBooking.pricing.totalPayable)
+    : undefined;
+  const outstandingRentDue =
+    totalPayable !== undefined
+      ? Math.max(0, totalPayable - recordedPaymentsTotal)
+      : 0;
+
+  const incompleteDataReasons: string[] = [];
+  if (!linkedBooking) {
+    incompleteDataReasons.push(
+      "Manual resident entry has no linked booking contract ledger — verify any pending rent manually in Finance.",
+    );
+  }
+  if (securityDeposit === undefined) {
+    incompleteDataReasons.push(
+      "Security deposit is not recorded on the resident or booking profile.",
+    );
+  }
+
+  const potentialRefundableBalance =
+    securityDeposit !== undefined
+      ? Math.max(0, securityDeposit - outstandingRentDue - recordedRefundsTotal)
+      : undefined;
+
+  const requiresManualReview = incompleteDataReasons.length > 0;
+  let settlementStatus: CheckoutSettlementStatus = "SETTLED";
+  let settlementStatusLabel = "All booking dues settled";
+
+  if (requiresManualReview) {
+    settlementStatus = "MANUAL_REVIEW_REQUIRED";
+    settlementStatusLabel = "Manual financial review required";
+  } else if (outstandingRentDue > 0) {
+    settlementStatus = "BALANCE_DUE";
+    settlementStatusLabel = "Outstanding rent balance due";
+  } else if ((potentialRefundableBalance ?? 0) > 0) {
+    settlementStatus = "REFUNDABLE_DEPOSIT";
+    settlementStatusLabel = "Deposit refund pending Finance processing";
+  }
+
+  return {
+    hasLinkedBooking: Boolean(linkedBooking),
+    linkedBookingReference: linkedBooking?.bookingReference,
+    totalPayable,
+    recordedPaymentsTotal,
+    recordedRefundsTotal,
+    outstandingRentDue,
+    securityDeposit,
+    potentialRefundableBalance,
+    settlementStatus,
+    settlementStatusLabel,
+    incompleteDataReasons,
+    requiresManualReview,
+    separationDisclaimer:
+      "Read-only settlement summary from existing Finance & Booking records. Completing checkout never creates payments, processes refunds, or generates receipts — execute settlements separately in Finance.",
+  };
+}
+
+function evaluateMoveOutRequestCheckout(
+  req: ResidentMoveOutRequestDto,
+  resident: OwnerResidentDto | undefined,
+): {
+  isEligible: boolean;
+  blockers: string[];
+  bedCurrentState: "AVAILABLE" | "HELD" | "OCCUPIED" | "BLOCKED" | "MISSING";
+  room: RoomCatalogItemDto | undefined;
+} {
+  const blockers: string[] = [];
+  let bedCurrentState: "AVAILABLE" | "HELD" | "OCCUPIED" | "BLOCKED" | "MISSING" =
+    "MISSING";
+  let room: RoomCatalogItemDto | undefined;
+
+  if (!resident) {
+    blockers.push("Associated resident record could not be found.");
+    return { isEligible: false, blockers, bedCurrentState, room };
+  }
+
+  if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(resident.propertyId)) {
+    blockers.push(
+      "Owner account is not authorized to manage checkout for this property.",
+    );
+  }
+
+  const checkoutStatus =
+    req.checkoutMetadata?.checkoutStatus ?? req.checkoutStatus;
+  if (req.status === "PROCESSED" || checkoutStatus === "COMPLETED") {
+    blockers.push("Checkout is already completed for this move-out request.");
+  } else if (checkoutStatus === "CANCELLED") {
+    blockers.push("This checkout process was cancelled prior to completion.");
+  } else if (req.status !== "APPROVED") {
+    blockers.push(
+      `Move-out request must be Approved before checkout (current status: ${req.status}).`,
+    );
+  }
+
+  if (resident.residentStatus === "MOVED_OUT") {
+    blockers.push("Resident is already marked as Moved Out.");
+  } else if (resident.residentStatus !== "NOTICE_PERIOD") {
+    blockers.push(
+      `Resident must be in NOTICE_PERIOD status before checkout (current status: ${resident.residentStatus}).`,
+    );
+  }
+
+  if (
+    !isValidCalendarIsoDate(req.expectedMoveOutDate) ||
+    req.expectedMoveOutDate <= resident.moveInDate
+  ) {
+    blockers.push(
+      `Approved move-out date must be a valid date after check-in (${resident.moveInDate}).`,
+    );
+  }
+
+  if (!resident.assignedRoomId) {
+    bedCurrentState = "MISSING";
+    blockers.push("Resident has no assigned physical room in inventory.");
+  } else {
+    room = runtimeRooms.find(
+      (r) => r.id === resident.assignedRoomId && r.propertyId === resident.propertyId,
+    );
+    if (!room) {
+      bedCurrentState = "MISSING";
+      blockers.push("Assigned physical room could not be found in Room Inventory.");
+    } else if (resident.occupancyMode === "EXCLUSIVE_ROOM") {
+      const occupiedBed = room.beds.find(
+        (b) => b.state === "OCCUPIED" || b.state === "HELD",
+      );
+      bedCurrentState = occupiedBed
+        ? occupiedBed.state
+        : (room.beds[0]?.state ?? "MISSING");
+      if (
+        !occupiedBed &&
+        req.status !== "PROCESSED" &&
+        checkoutStatus !== "COMPLETED"
+      ) {
+        blockers.push(
+          "Exclusive room beds are already released (Available); verify inventory before completing checkout.",
+        );
+      }
+    } else {
+      const bed = room.beds.find((b) => b.id === resident.assignedBedId);
+      if (!bed) {
+        bedCurrentState = "MISSING";
+        blockers.push("Assigned bed record could not be found inside the room.");
+      } else {
+        bedCurrentState = bed.state;
+        if (
+          bed.state !== "OCCUPIED" &&
+          bed.state !== "HELD" &&
+          req.status !== "PROCESSED" &&
+          checkoutStatus !== "COMPLETED"
+        ) {
+          blockers.push(
+            `Assigned bed (${resident.assignedBedLabel ?? bed.bedCode}) is already ${bed.state} — cannot repeat bed release.`,
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    isEligible: blockers.length === 0,
+    blockers,
+    bedCurrentState,
+    room,
+  };
+}
+
+function buildCheckoutSummaryItem(
+  req: ResidentMoveOutRequestDto,
+  propertyName: string,
+): OwnerCheckoutSummaryItemDto {
+  const resident = runtimeResidents.find(
+    (r) => r.id === req.residentId && r.propertyId === req.propertyId,
+  );
+  const meta = req.checkoutMetadata;
+  const fallbackStatus: OwnerCheckoutStatus =
+    req.status === "PROCESSED" ? "COMPLETED" : "AWAITING_CHECKOUT";
+  const checkoutStatus: OwnerCheckoutStatus =
+    meta?.checkoutStatus ?? req.checkoutStatus ?? fallbackStatus;
+  const checklist = normalizeCheckoutChecklist(
+    meta?.checklist ?? createEmptyCheckoutChecklist(),
+  );
+  const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+
+  return {
+    requestId: req.id,
+    requestReference: req.requestReference,
+    residentId: req.residentId,
+    residentReference: req.residentReference,
+    residentName: resident?.fullName ?? req.residentReference,
+    propertyId: req.propertyId,
+    propertyName,
+    origin: resident?.origin ?? "MANUAL",
+    assignedRoomId: resident?.assignedRoomId,
+    assignedRoomNo: resident?.assignedRoomNo,
+    assignedBedId: resident?.assignedBedId,
+    assignedBedLabel: resident?.assignedBedLabel,
+    occupancyMode: resident?.occupancyMode ?? "PER_BED",
+    moveInDate: resident?.moveInDate ?? req.createdAtIso.slice(0, 10),
+    approvedMoveOutDate: req.expectedMoveOutDate,
+    actualCheckoutDate:
+      meta?.actualCheckoutDate ??
+      req.actualCheckoutDate ??
+      resident?.actualMoveOutDate,
+    currentResidentStatus: resident?.residentStatus ?? "ACTIVE",
+    moveOutRequestStatus: req.status,
+    checkoutStatus,
+    checklist,
+    checklistCompletedCount: countCheckoutChecklistCompleted(checklist),
+    checklistTotalCount: 7,
+    inspectionNote: meta?.inspectionNote,
+    cancellationReason: meta?.cancellationReason,
+    completedAtIso: meta?.completedAtIso ?? req.checkoutCompletedAtIso,
+    completedBy: meta?.completedBy,
+    cancelledAtIso: meta?.cancelledAtIso,
+    financialSummary: buildCheckoutFinancialSummary(resident),
+    isEligibleForCheckout: evaluation.isEligible,
+    eligibilityBlockers: evaluation.blockers,
+    bedCurrentState: evaluation.bedCurrentState,
+    isDemoMock: true,
+  };
+}
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -1394,5 +1800,2121 @@ export class MockResidentRepository implements IResidentRepository {
     persistRuntimeResidents();
 
     return buildSuccess(resident, { propertyId: resident.propertyId });
+  }
+
+  async listOwnerMoveOutRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMoveOutRequestListResultDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to access this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const toViewDto = (
+      req: ResidentMoveOutRequestDto,
+    ): OwnerResidentMoveOutRequestViewDto => {
+      const resident = runtimeResidents.find((r) => r.id === req.residentId);
+      return {
+        id: req.id,
+        requestReference: req.requestReference,
+        residentId: req.residentId,
+        residentReference: req.residentReference,
+        residentName: resident?.fullName ?? req.residentReference,
+        propertyId: req.propertyId,
+        propertyName: property.name,
+        assignedRoomNo: resident?.assignedRoomNo,
+        assignedBedLabel: resident?.assignedBedLabel,
+        currentResidentStatus: resident?.residentStatus ?? "ACTIVE",
+        expectedMoveOutDate: req.expectedMoveOutDate,
+        reason: req.reason,
+        status: req.status,
+        createdAtIso: req.createdAtIso,
+        reviewedAtIso: req.reviewedAtIso,
+        reviewedBy: req.reviewedBy,
+        ownerDecisionNote: req.ownerDecisionNote,
+        isDemoMock: true,
+      };
+    };
+
+    const scopedAll = runtimeResidentMoveOutRequests
+      .filter((r) => r.propertyId === propertyId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map(toViewDto);
+
+    const pendingCount = scopedAll.filter(
+      (r) => r.status === "PENDING_OWNER_REVIEW",
+    ).length;
+    const approvedCount = scopedAll.filter((r) => r.status === "APPROVED").length;
+    const rejectedCount = scopedAll.filter((r) => r.status === "REJECTED").length;
+    const withdrawnCount = scopedAll.filter(
+      (r) => r.status === "WITHDRAWN" || r.status === "CANCELLED_BY_RESIDENT",
+    ).length;
+
+    let filtered = scopedAll;
+    if (params?.status && params.status !== "ALL") {
+      filtered = filtered.filter((r) => {
+        if (params.status === "WITHDRAWN") {
+          return r.status === "WITHDRAWN" || r.status === "CANCELLED_BY_RESIDENT";
+        }
+        return r.status === params.status;
+      });
+    }
+    const q = params?.search?.trim().toLowerCase() ?? "";
+    if (q) {
+      filtered = filtered.filter(
+        (r) =>
+          r.requestReference.toLowerCase().includes(q) ||
+          r.residentName.toLowerCase().includes(q) ||
+          r.residentReference.toLowerCase().includes(q) ||
+          (r.assignedRoomNo?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    return buildSuccess(
+      {
+        items: filtered,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+        withdrawnCount,
+      },
+      { propertyId },
+    );
+  }
+
+  async reviewMoveOutRequest(
+    input: ReviewOwnerMoveOutRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMoveOutRequestViewDto>> {
+    hydrateRuntimeStore();
+
+    if (
+      input.idempotencyKey &&
+      processedMoveOutReviewMutations.has(input.idempotencyKey)
+    ) {
+      return buildSuccess(
+        processedMoveOutReviewMutations.get(input.idempotencyKey)!,
+        { propertyId: input.propertyId, idempotentReplay: true },
+      );
+    }
+
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Simulated server error while recording move-out review decision. Request state was preserved — please retry.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to review requests for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === input.requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Move-out notice request was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: this request belongs to a different property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Only pending requests can be approved or rejected (current status: ${req.status}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (input.decision !== "APPROVED" && input.decision !== "REJECTED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Decision must be APPROVED or REJECTED.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find(
+      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+    );
+    if (!resident) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Associated resident record was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const cleanNote = input.decisionNote?.trim() || undefined;
+
+    if (input.decision === "APPROVED") {
+      // Transition ACTIVE -> NOTICE_PERIOD (NEVER MOVED_OUT and NEVER release occupied bed here)
+      if (resident.residentStatus === "ACTIVE") {
+        const noticeRes = await this.recordMoveOutNotice({
+          propertyId: input.propertyId,
+          residentId: resident.id,
+          expectedMoveOutDate: req.expectedMoveOutDate,
+          noticeDate: req.createdAtIso.slice(0, 10),
+          noticeReason: req.reason,
+        });
+        if (!noticeRes.success) {
+          return {
+            success: false,
+            error: noticeRes.error,
+            requestId: generateRequestId("RES"),
+          };
+        }
+      } else {
+        resident.activityLog.push({
+          id: `res_act_rev_${Date.now().toString(36)}`,
+          timestampIso: nowIso,
+          actorLabel: reviewerLabel,
+          action: `Approved move-out notice request ${req.requestReference}`,
+          note: cleanNote,
+        });
+        resident.updatedAtIso = nowIso;
+      }
+    } else {
+      resident.activityLog.push({
+        id: `res_act_rev_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: reviewerLabel,
+        action: `Rejected move-out notice request ${req.requestReference}`,
+        note: cleanNote,
+      });
+      resident.updatedAtIso = nowIso;
+    }
+
+    req.status = input.decision;
+    req.reviewedAtIso = nowIso;
+    req.reviewedBy = reviewerLabel;
+    req.ownerDecisionNote = cleanNote;
+    if (input.decision === "APPROVED") {
+      req.checkoutStatus = "AWAITING_CHECKOUT";
+      req.checkoutMetadata = {
+        checkoutStatus: "AWAITING_CHECKOUT",
+        checklist: createEmptyCheckoutChecklist(),
+      };
+    }
+
+    persistRuntimeResidentRequests();
+    persistRuntimeResidents();
+
+    const viewDto: OwnerResidentMoveOutRequestViewDto = {
+      id: req.id,
+      requestReference: req.requestReference,
+      residentId: req.residentId,
+      residentReference: req.residentReference,
+      residentName: resident.fullName,
+      propertyId: req.propertyId,
+      propertyName: property.name,
+      assignedRoomNo: resident.assignedRoomNo,
+      assignedBedLabel: resident.assignedBedLabel,
+      currentResidentStatus: resident.residentStatus,
+      expectedMoveOutDate: req.expectedMoveOutDate,
+      reason: req.reason,
+      status: req.status,
+      createdAtIso: req.createdAtIso,
+      reviewedAtIso: req.reviewedAtIso,
+      reviewedBy: req.reviewedBy,
+      ownerDecisionNote: req.ownerDecisionNote,
+      isDemoMock: true,
+    };
+
+    if (input.idempotencyKey) {
+      processedMoveOutReviewMutations.set(
+        input.idempotencyKey,
+        cloneData(viewDto),
+      );
+    }
+
+    return buildSuccess(viewDto, { propertyId: input.propertyId });
+  }
+
+  async listOwnerCheckouts(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerCheckoutFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerCheckoutListResultDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to access checkouts for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const checkoutRequests = runtimeResidentMoveOutRequests
+      .filter(
+        (r) =>
+          r.propertyId === propertyId &&
+          (r.status === "APPROVED" ||
+            r.status === "PROCESSED" ||
+            Boolean(r.checkoutMetadata)),
+      )
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map((req) => buildCheckoutSummaryItem(req, property.name));
+
+    const awaitingCount = checkoutRequests.filter(
+      (c) => c.checkoutStatus === "AWAITING_CHECKOUT",
+    ).length;
+    const inProgressCount = checkoutRequests.filter(
+      (c) => c.checkoutStatus === "CHECKOUT_IN_PROGRESS",
+    ).length;
+    const completedCount = checkoutRequests.filter(
+      (c) => c.checkoutStatus === "COMPLETED",
+    ).length;
+    const cancelledCount = checkoutRequests.filter(
+      (c) => c.checkoutStatus === "CANCELLED",
+    ).length;
+
+    let filtered = checkoutRequests;
+    if (params?.status && params.status !== "ALL") {
+      filtered = filtered.filter((c) => c.checkoutStatus === params.status);
+    }
+    const q = params?.search?.trim().toLowerCase() ?? "";
+    if (q) {
+      filtered = filtered.filter(
+        (c) =>
+          c.requestReference.toLowerCase().includes(q) ||
+          c.residentName.toLowerCase().includes(q) ||
+          c.residentReference.toLowerCase().includes(q) ||
+          (c.assignedRoomNo?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    return buildSuccess(
+      {
+        items: filtered,
+        awaitingCount,
+        inProgressCount,
+        completedCount,
+        cancelledCount,
+      },
+      { propertyId },
+    );
+  }
+
+  async getResidentCheckoutDetail(
+    propertyId: string,
+    requestId: string,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Move-out checkout record was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: this checkout belongs to another property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
+      propertyId,
+    });
+  }
+
+  async checkResidentCheckoutEligibility(
+    propertyId: string,
+    residentId: string,
+  ): Promise<ApiResponse<OwnerCheckoutEligibilityDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to access this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find((r) => r.id === residentId.trim());
+    if (!resident) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Resident not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (resident.propertyId !== propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property resident access forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const matchingReqs = runtimeResidentMoveOutRequests
+      .filter((r) => r.residentId === resident.id && r.propertyId === propertyId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+
+    const approvedReq = matchingReqs.find((r) => r.status === "APPROVED");
+    const latestReq = approvedReq ?? matchingReqs[0];
+
+    if (!latestReq) {
+      return buildSuccess(
+        {
+          eligible: false,
+          residentId: resident.id,
+          residentReference: resident.residentReference,
+          residentStatus: resident.residentStatus,
+          roomAllocationValid: Boolean(resident.assignedRoomId),
+          blockers: [
+            "No move-out notice request found for this resident. Resident must submit a notice request and receive Owner approval before checkout.",
+          ],
+        },
+        { propertyId },
+      );
+    }
+
+    const evaluation = evaluateMoveOutRequestCheckout(latestReq, resident);
+    return buildSuccess(
+      {
+        eligible: evaluation.isEligible,
+        residentId: resident.id,
+        residentReference: resident.residentReference,
+        residentStatus: resident.residentStatus,
+        requestId: latestReq.id,
+        requestReference: latestReq.requestReference,
+        requestStatus: latestReq.status,
+        approvedMoveOutDate: latestReq.expectedMoveOutDate,
+        roomAllocationValid: evaluation.bedCurrentState !== "MISSING",
+        blockers: evaluation.blockers,
+      },
+      { propertyId },
+    );
+  }
+
+  async initiateOrSaveCheckoutChecklist(
+    input: SaveOwnerCheckoutProgressInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    hydrateRuntimeStore();
+
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Simulated error saving checkout inspection checklist. Existing progress remains intact.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to update checkouts for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === input.requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Move-out request could not be found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property access forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find(
+      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+    );
+    const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+    if (!evaluation.isEligible || !resident) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            evaluation.blockers[0] ??
+            "Resident is not eligible to start or update checkout.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const cleanActualDate = input.actualCheckoutDate?.trim() || undefined;
+    if (cleanActualDate) {
+      if (!isValidCalendarIsoDate(cleanActualDate)) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message: "Provide a valid checkout date (YYYY-MM-DD).",
+            fieldErrors: {
+              actualCheckoutDate: ["Enter a valid calendar date (YYYY-MM-DD)."],
+            },
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+      if (cleanActualDate < resident.moveInDate) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message: `Checkout date cannot be earlier than move-in date (${resident.moveInDate}).`,
+            fieldErrors: {
+              actualCheckoutDate: [
+                `Must be on or after move-in date (${resident.moveInDate}).`,
+              ],
+            },
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const wasAwaiting =
+      !req.checkoutMetadata ||
+      req.checkoutMetadata.checkoutStatus === "AWAITING_CHECKOUT";
+
+    const nextChecklist = normalizeCheckoutChecklist(input.checklist);
+    const prevMeta = req.checkoutMetadata;
+    const nextMeta: OwnerMoveOutCheckoutMetadataDto = {
+      checkoutStatus: "CHECKOUT_IN_PROGRESS",
+      checklist: nextChecklist,
+      inspectionNote: input.inspectionNote?.trim() || undefined,
+      actualCheckoutDate: cleanActualDate ?? prevMeta?.actualCheckoutDate,
+      initiatedAtIso: prevMeta?.initiatedAtIso ?? nowIso,
+    };
+
+    req.checkoutStatus = "CHECKOUT_IN_PROGRESS";
+    req.checkoutMetadata = nextMeta;
+
+    if (wasAwaiting) {
+      resident.activityLog.push({
+        id: `res_act_co_init_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: `${MOCK_SESSIONS.owner.displayName} (Owner)`,
+        action: `Initiated checkout checklist for ${req.requestReference}`,
+        note: "Resident stays in NOTICE_PERIOD and bed remains Occupied until completion.",
+      });
+      resident.updatedAtIso = nowIso;
+      persistRuntimeResidents();
+    }
+
+    persistRuntimeResidentRequests();
+
+    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
+      propertyId: input.propertyId,
+    });
+  }
+
+  async completeResidentCheckout(
+    input: CompleteOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    hydrateRuntimeStore();
+
+    if (
+      input.idempotencyKey &&
+      processedCheckoutMutations.has(input.idempotencyKey)
+    ) {
+      return buildSuccess(
+        processedCheckoutMutations.get(input.idempotencyKey)!,
+        { propertyId: input.propertyId, idempotentReplay: true },
+      );
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to complete checkouts for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === input.requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Move-out request could not be found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: cannot check out a resident in another property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find(
+      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+    );
+    const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+    if (!evaluation.isEligible || !resident || !evaluation.room) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            evaluation.blockers[0] ??
+            "Resident is not eligible for checkout completion.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const cleanActualDate =
+      input.actualCheckoutDate?.trim() || getTodayIsoDate();
+    if (!isValidCalendarIsoDate(cleanActualDate)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Provide a valid actual checkout date (YYYY-MM-DD).",
+          fieldErrors: {
+            actualCheckoutDate: ["Enter a valid calendar date (YYYY-MM-DD)."],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (cleanActualDate < resident.moveInDate) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Actual checkout date cannot precede resident move-in date (${resident.moveInDate}).`,
+          fieldErrors: {
+            actualCheckoutDate: [
+              `Must be on or after move-in date (${resident.moveInDate}).`,
+            ],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const normalizedChecklist = normalizeCheckoutChecklist(input.checklist);
+    const missingItems = findIncompleteCheckoutChecklistLabels(
+      normalizedChecklist,
+    );
+    if (missingItems.length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Complete all 7 mandatory checkout checklist items before finalizing (${missingItems.length} remaining: ${missingItems[0]}).`,
+          fieldErrors: {
+            checklist: missingItems,
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const room = evaluation.room;
+    const linkedBooking = resident.sourceBookingId
+      ? runtimeBookings.find(
+          (b) =>
+            b.id === resident.sourceBookingId &&
+            b.propertyId === resident.propertyId,
+        )
+      : undefined;
+
+    // Pre-transaction deep snapshots for true atomic rollback within mock runtime
+    const residentSnapshot = cloneData(resident);
+    const roomSnapshot = cloneData(room);
+    const reqSnapshot = cloneData(req);
+    const bookingSnapshot = linkedBooking ? cloneData(linkedBooking) : null;
+
+    const nowIso = new Date().toISOString();
+    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const cleanNote = input.inspectionNote?.trim() || undefined;
+
+    try {
+      // Step 1: Transition resident to MOVED_OUT with audit log
+      const prevResidentStatus = resident.residentStatus;
+      resident.residentStatus = "MOVED_OUT";
+      resident.actualMoveOutDate = cleanActualDate;
+      resident.updatedAtIso = nowIso;
+      resident.activityLog.push({
+        id: `res_act_co_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: reviewerLabel,
+        action: `Checkout completed (${req.requestReference})`,
+        fromStatus: prevResidentStatus,
+        toStatus: "MOVED_OUT",
+        note: [
+          `Actual checkout: ${cleanActualDate}`,
+          `Room condition: ${normalizedChecklist.roomConditionGrade}`,
+          cleanNote,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+
+      // Simulated persistence failure mid-transaction tests atomicity & full rollback
+      if (input.simulateFailure) {
+        throw new Error(
+          "Simulated atomic checkout failure mid-transaction.",
+        );
+      }
+
+      // Step 2: Release assigned bed(s) in Room Inventory atomically
+      if (resident.occupancyMode === "EXCLUSIVE_ROOM") {
+        let releasedAny = false;
+        for (const bed of room.beds) {
+          if (bed.state === "OCCUPIED" || bed.state === "HELD") {
+            bed.state = "AVAILABLE";
+            releasedAny = true;
+          }
+        }
+        if (!releasedAny) {
+          throw new Error("Exclusive room bed release conflict detected.");
+        }
+      } else {
+        const bed = room.beds.find((b) => b.id === resident.assignedBedId);
+        if (!bed || (bed.state !== "OCCUPIED" && bed.state !== "HELD")) {
+          throw new Error("Target bed is unavailable for release.");
+        }
+        bed.state = "AVAILABLE";
+      }
+      recalculateRoomAvailableCount(room);
+
+      // Step 3: Sync linked booking to CHECKED_OUT if still CHECKED_IN (preserving history)
+      if (linkedBooking && linkedBooking.bookingStatus === "CHECKED_IN") {
+        const prevBookingStatus = linkedBooking.bookingStatus;
+        linkedBooking.bookingStatus = "CHECKED_OUT";
+        linkedBooking.updatedAtIso = nowIso;
+        linkedBooking.activityLog.push({
+          id: `act_co_${Date.now().toString(36)}`,
+          timestampIso: nowIso,
+          actorLabel: reviewerLabel,
+          action: "Guest checked out",
+          fromStatus: prevBookingStatus,
+          toStatus: "CHECKED_OUT",
+          note: `Synchronized from resident checkout ${req.requestReference} (${cleanActualDate}).`,
+        });
+      }
+
+      // Step 4: Mark move-out request PROCESSED with full audit metadata
+      req.status = "PROCESSED";
+      req.checkoutStatus = "COMPLETED";
+      req.actualCheckoutDate = cleanActualDate;
+      req.checkoutCompletedAtIso = nowIso;
+      req.checkoutMetadata = {
+        checkoutStatus: "COMPLETED",
+        checklist: normalizedChecklist,
+        inspectionNote: cleanNote,
+        actualCheckoutDate: cleanActualDate,
+        initiatedAtIso: req.checkoutMetadata?.initiatedAtIso ?? nowIso,
+        completedAtIso: nowIso,
+        completedBy: reviewerLabel,
+      };
+
+      // Commit all runtime stores together (zero finance/payment creation!)
+      persistRuntimeRooms();
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeResidentRequests();
+
+      const resultDto = buildCheckoutSummaryItem(req, property.name);
+      if (input.idempotencyKey) {
+        processedCheckoutMutations.set(
+          input.idempotencyKey,
+          cloneData(resultDto),
+        );
+      }
+
+      return buildSuccess(resultDto, { propertyId: input.propertyId });
+    } catch {
+      // Atomic rollback of EVERY mutated entity & store
+      Object.assign(resident, residentSnapshot);
+      Object.assign(room, roomSnapshot);
+      Object.assign(req, reqSnapshot);
+      if (linkedBooking && bookingSnapshot) {
+        Object.assign(linkedBooking, bookingSnapshot);
+      }
+
+      persistRuntimeRooms();
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeResidentRequests();
+
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Checkout could not be completed and was rolled back atomically. Resident stay and bed occupancy remain unchanged — please retry.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+  }
+
+  async cancelResidentCheckout(
+    input: CancelOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    hydrateRuntimeStore();
+
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Simulated server error cancelling checkout. Current checkout state was preserved — please retry.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to cancel checkouts for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === input.requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Move-out checkout record could not be found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property checkout cancellation forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find(
+      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+    );
+    if (
+      req.status === "PROCESSED" ||
+      req.checkoutMetadata?.checkoutStatus === "COMPLETED" ||
+      req.checkoutStatus === "COMPLETED" ||
+      resident?.residentStatus === "MOVED_OUT"
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            "Completed checkouts cannot be cancelled or automatically reversed.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (
+      req.checkoutMetadata?.checkoutStatus === "CANCELLED" ||
+      req.checkoutStatus === "CANCELLED"
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: "This checkout process has already been cancelled.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (req.status !== "APPROVED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Only an approved checkout workflow prior to completion can be cancelled (current request status: ${req.status}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const reason = input.cancellationReason?.trim() || "Cancelled by Owner prior to completion.";
+
+    const prevMeta = req.checkoutMetadata;
+    req.checkoutStatus = "CANCELLED";
+    req.checkoutMetadata = {
+      checkoutStatus: "CANCELLED",
+      checklist: normalizeCheckoutChecklist(
+        prevMeta?.checklist ?? createEmptyCheckoutChecklist(),
+      ),
+      inspectionNote: prevMeta?.inspectionNote,
+      actualCheckoutDate: prevMeta?.actualCheckoutDate,
+      initiatedAtIso: prevMeta?.initiatedAtIso,
+      cancelledAtIso: nowIso,
+      cancelledBy: reviewerLabel,
+      cancellationReason: reason,
+    };
+
+    if (resident) {
+      resident.activityLog.push({
+        id: `res_act_co_can_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: reviewerLabel,
+        action: `Cancelled move-out checkout workflow (${req.requestReference})`,
+        note: `${reason} Resident status (${resident.residentStatus}) and occupied bed remain unchanged.`,
+      });
+      resident.updatedAtIso = nowIso;
+      persistRuntimeResidents();
+    }
+
+    persistRuntimeResidentRequests();
+
+    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
+      propertyId: input.propertyId,
+    });
+  }
+
+  async listOwnerOnboarding(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerOnboardingFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerOnboardingListResultDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to view onboarding records for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const scopedBookings = runtimeBookings
+      .filter(
+        (b) =>
+          b.propertyId === propertyId &&
+          (b.bookingStatus === "CONFIRMED" ||
+            b.bookingStatus === "CHECKED_IN" ||
+            b.bookingStatus === "PENDING" ||
+            b.bookingStatus === "CANCELLED" ||
+            b.bookingStatus === "REJECTED"),
+      )
+      .sort((a, b) => a.moveInDate.localeCompare(b.moveInDate));
+
+    const allItems = scopedBookings.map((b) =>
+      buildOnboardingSummaryItem(b, property.name),
+    );
+
+    const awaitingCount = allItems.filter(
+      (i) => i.overallStatus === "AWAITING_ONBOARDING",
+    ).length;
+    const documentsPendingCount = allItems.filter(
+      (i) => i.overallStatus === "DOCUMENTS_PENDING",
+    ).length;
+    const paymentReviewCount = allItems.filter(
+      (i) => i.overallStatus === "PAYMENT_REVIEW",
+    ).length;
+    const readyForCheckInCount = allItems.filter(
+      (i) => i.overallStatus === "READY_FOR_CHECKIN",
+    ).length;
+    const checkedInCount = allItems.filter(
+      (i) => i.overallStatus === "CHECKED_IN",
+    ).length;
+    const blockedCount = allItems.filter(
+      (i) => i.overallStatus === "BLOCKED",
+    ).length;
+
+    let filtered = allItems;
+    if (params?.status && params.status !== "ALL") {
+      filtered = filtered.filter((i) => i.overallStatus === params.status);
+    }
+    const q = params?.search?.trim().toLowerCase() ?? "";
+    if (q) {
+      filtered = filtered.filter(
+        (i) =>
+          i.residentName.toLowerCase().includes(q) ||
+          i.bookingReference.toLowerCase().includes(q) ||
+          i.onboardingReference.toLowerCase().includes(q) ||
+          (i.residentReference?.toLowerCase().includes(q) ?? false) ||
+          (i.assignedRoomNo?.toLowerCase().includes(q) ?? false) ||
+          (i.assignedBedLabel?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    return buildSuccess(
+      {
+        items: filtered,
+        awaitingCount,
+        documentsPendingCount,
+        paymentReviewCount,
+        readyForCheckInCount,
+        checkedInCount,
+        blockedCount,
+      },
+      { propertyId },
+    );
+  }
+
+  async getOnboardingDetail(
+    propertyId: string,
+    bookingId: string,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to access this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Booking onboarding record was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property onboarding access forbidden: booking belongs to another property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId,
+    });
+  }
+
+  async verifyOrLinkOnboardingResident(
+    input: VerifyOnboardingResidentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message: "Simulated server failure while verifying resident info.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Booking not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property resident onboarding is forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.bookingStatus !== "CONFIRMED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Only Confirmed bookings can complete resident onboarding verification (current booking status: ${booking.bookingStatus}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    let resident = runtimeResidents.find(
+      (r) => r.sourceBookingId === booking.id && r.propertyId === input.propertyId,
+    );
+
+    if (resident) {
+      const nextPhone = input.phone?.trim() || resident.phone;
+      const nextName = input.fullName?.trim() || resident.fullName;
+      const nextEmail = input.email?.trim() ?? resident.email;
+      const nextEmName =
+        input.emergencyContactName?.trim() || resident.emergencyContact.name;
+      const nextEmPhone =
+        input.emergencyContactPhone?.trim() || resident.emergencyContact.phone;
+      const fieldErrors: Record<string, string[]> = {};
+      if (nextName.length < 2) {
+        fieldErrors.fullName = ["Resident name must be at least 2 characters."];
+      }
+      if (!indianPhoneSchema.safeParse(nextPhone).success) {
+        fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number."];
+      }
+      if (nextEmail && !emailSchema.safeParse(nextEmail).success) {
+        fieldErrors.email = ["Enter a valid email address."];
+      }
+      if (nextEmName.length < 2) {
+        fieldErrors.emergencyContactName = [
+          "Emergency contact name must be at least 2 characters.",
+        ];
+      }
+      if (!indianPhoneSchema.safeParse(nextEmPhone).success) {
+        fieldErrors.emergencyContactPhone = [
+          "Enter a valid 10-digit emergency mobile number.",
+        ];
+      } else if (nextEmPhone === nextPhone) {
+        fieldErrors.emergencyContactPhone = [
+          "Emergency contact phone must differ from resident phone.",
+        ];
+      }
+      if (Object.keys(fieldErrors).length > 0) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message: "Review highlighted resident verification fields.",
+            fieldErrors,
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+
+      resident.fullName = nextName;
+      resident.phone = nextPhone;
+      resident.email = nextEmail || undefined;
+      resident.emergencyContact = {
+        name: nextEmName,
+        phone: nextEmPhone,
+        relation:
+          input.emergencyContactRelation?.trim() ||
+          resident.emergencyContact.relation,
+      };
+      if (input.permanentAddress !== undefined) {
+        resident.permanentAddress = input.permanentAddress.trim() || undefined;
+      }
+      resident.updatedAtIso = new Date().toISOString();
+      persistRuntimeResidents();
+    } else {
+      const fullName = (input.fullName ?? booking.guestName).trim();
+      const phone = (input.phone ?? booking.guestPhone).trim();
+      const email = (input.email ?? booking.guestEmail)?.trim() || undefined;
+      const emergencyName = input.emergencyContactName?.trim() ?? "";
+      const emergencyPhone = input.emergencyContactPhone?.trim() ?? "";
+      const fieldErrors: Record<string, string[]> = {};
+
+      if (fullName.length < 2) {
+        fieldErrors.fullName = ["Resident full name is required."];
+      }
+      if (!indianPhoneSchema.safeParse(phone).success) {
+        fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number."];
+      }
+      if (email && !emailSchema.safeParse(email).success) {
+        fieldErrors.email = ["Enter a valid email address."];
+      }
+      if (emergencyName.length < 2) {
+        fieldErrors.emergencyContactName = [
+          "Emergency contact name is required (at least 2 characters).",
+        ];
+      }
+      if (!indianPhoneSchema.safeParse(emergencyPhone).success) {
+        fieldErrors.emergencyContactPhone = [
+          "Enter a valid 10-digit Indian emergency mobile number.",
+        ];
+      } else if (emergencyPhone === phone) {
+        fieldErrors.emergencyContactPhone = [
+          "Emergency contact mobile must differ from resident phone.",
+        ];
+      }
+
+      if (Object.keys(fieldErrors).length > 0) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message:
+              "Enter and verify resident & emergency contact details before linking the RESERVED stay.",
+            fieldErrors,
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      resident = {
+        id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
+        residentReference: generateResidentRef(),
+        origin: "BOOKING",
+        propertyId: property.id,
+        propertyName: property.name,
+        propertyCode: property.code,
+        sourceBookingId: booking.id,
+        sourceBookingReference: booking.bookingReference,
+        sourceInquiryReference: booking.sourceInquiryReference,
+        fullName,
+        phone,
+        email,
+        permanentAddress: input.permanentAddress?.trim() || undefined,
+        emergencyContact: {
+          name: emergencyName,
+          phone: emergencyPhone,
+          relation: input.emergencyContactRelation?.trim() || undefined,
+        },
+        roomCategoryId: booking.roomCategoryId,
+        roomCategoryName: booking.roomCategoryName,
+        occupancyMode: booking.occupancyMode,
+        sharingLabel: booking.sharingLabel,
+        assignedRoomId: booking.assignedRoomId,
+        assignedRoomNo: booking.assignedRoomNo,
+        assignedBedId: booking.assignedBedId,
+        assignedBedLabel: booking.assignedBedLabel,
+        assignedBedCode: booking.assignedBedCode,
+        moveInDate: booking.moveInDate,
+        expectedMoveOutDate: booking.expectedMoveOutDate,
+        monthlyRent: booking.pricing.monthlyRent,
+        securityDeposit: booking.pricing.securityDeposit,
+        residentStatus: "RESERVED",
+        notes: booking.notes,
+        activityLog: [
+          {
+            id: `res_act_${Date.now().toString(36)}_1`,
+            timestampIso: nowIso,
+            actorLabel: `${MOCK_SESSIONS.owner.displayName} (Owner)`,
+            action: `Onboarded RESERVED resident via ${booking.bookingReference}`,
+            toStatus: "RESERVED",
+            note: booking.assignedRoomNo
+              ? `Reserved ${booking.assignedRoomNo}${booking.assignedBedLabel ? ` · ${booking.assignedBedLabel}` : ""}.`
+              : "Awaiting room/bed assignment before check-in.",
+          },
+        ],
+        createdAtIso: nowIso,
+        updatedAtIso: nowIso,
+        isDemoMock: true,
+      };
+
+      runtimeResidents.unshift(resident);
+      persistRuntimeResidents();
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+    rec.residentId = resident.id;
+    rec.residentInfoVerified = true;
+    rec.residentInfoVerifiedAtIso = new Date().toISOString();
+    rec.bookingVerified = true;
+    persistRuntimeOnboardingRecords();
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId: property.id,
+    });
+  }
+
+  async updateOnboardingDocument(
+    input: UpdateOnboardingDocumentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message: "Simulated failure updating document verification.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Booking not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property document verification is forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.bookingStatus === "CHECKED_IN" || booking.bookingStatus === "CHECKED_OUT" || booking.bookingStatus === "CANCELLED" || booking.bookingStatus === "REJECTED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Documents cannot be modified when booking status is ${booking.bookingStatus}.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+    const doc = rec.documents.find((d) => d.type === input.documentType);
+    if (!doc) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Unsupported document category "${input.documentType}".`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const cleanNote = input.reviewNote?.trim() || undefined;
+    if (input.status === "REJECTED" && !cleanNote) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Provide a short rejection reason when marking ${doc.label} as Rejected.`,
+          fieldErrors: {
+            reviewNote: ["Rejection reason is required for rejected documents."],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    doc.status = input.status;
+    doc.reviewNote = cleanNote;
+    doc.updatedAtIso = new Date().toISOString();
+    doc.updatedBy = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+
+    persistRuntimeOnboardingRecords();
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId: property.id,
+    });
+  }
+
+  async verifyOnboardingRoomAllocation(
+    input: VerifyOnboardingAllocationInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message: "Simulated failure verifying room allocation.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Booking not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property room verification is forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const linkedResident = runtimeResidents.find(
+      (r) => r.sourceBookingId === booking.id && r.propertyId === property.id,
+    );
+    const allocationCheck = evaluateOnboardingRoomAllocation(
+      booking,
+      linkedResident,
+    );
+    if (!allocationCheck.valid) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            allocationCheck.issue ??
+            "Room and bed allocation is invalid for check-in.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+    rec.roomAllocationVerified = true;
+    rec.roomAllocationReviewedAtIso = new Date().toISOString();
+    persistRuntimeOnboardingRecords();
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId: property.id,
+    });
+  }
+
+  async verifyOnboardingPayment(
+    input: VerifyOnboardingPaymentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message: "Simulated failure recording payment verification.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Booking not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property payment review is forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const linkedResident = runtimeResidents.find(
+      (r) => r.sourceBookingId === booking.id && r.propertyId === property.id,
+    );
+    const paymentSummary = buildOnboardingPaymentSummary(booking, linkedResident);
+    if (input.reviewed && paymentSummary.requiresManualReview) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            paymentSummary.financialWarnings[0] ??
+            "Financial ledger requires manual resolution in Finance before check-in approval.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+    rec.paymentReviewed = Boolean(input.reviewed);
+    rec.paymentReviewedAtIso = input.reviewed
+      ? new Date().toISOString()
+      : undefined;
+    persistRuntimeOnboardingRecords();
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId: property.id,
+    });
+  }
+
+  async saveOnboardingCheckInChecklist(
+    input: SaveOnboardingChecklistInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message: "Simulated failure saving check-in checklist.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Booking not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property checklist edit is forbidden.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.bookingStatus !== "CONFIRMED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Checklist cannot be edited when booking status is ${booking.bookingStatus}.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const cleanDate = input.actualCheckInDate?.trim() || undefined;
+    if (cleanDate && !isValidCalendarIsoDate(cleanDate)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Provide a valid actual check-in date (YYYY-MM-DD).",
+          fieldErrors: {
+            actualCheckInDate: ["Enter a valid calendar date (YYYY-MM-DD)."],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+    rec.checklist = {
+      residentIdentityVerified: Boolean(input.checklist.residentIdentityVerified),
+      requiredDocumentsReviewed: Boolean(input.checklist.requiredDocumentsReviewed),
+      bookingAndDateVerified: Boolean(input.checklist.bookingAndDateVerified),
+      roomBedAllocationConfirmed: Boolean(input.checklist.roomBedAllocationConfirmed),
+      paymentDepositReviewed: Boolean(input.checklist.paymentDepositReviewed),
+      keysAccessHandedOver: Boolean(input.checklist.keysAccessHandedOver),
+      finalCheckInConfirmed: Boolean(input.checklist.finalCheckInConfirmed),
+    };
+    if (cleanDate) rec.actualCheckInDate = cleanDate;
+    rec.internalOwnerNote = input.internalOwnerNote?.trim() || undefined;
+    persistRuntimeOnboardingRecords();
+
+    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
+      propertyId: property.id,
+    });
+  }
+
+  async completeOnboardingCheckIn(
+    input: CompleteOnboardingCheckInInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    hydrateRuntimeStore();
+
+    if (
+      input.idempotencyKey &&
+      processedOnboardingCheckInMutations.has(input.idempotencyKey)
+    ) {
+      return buildSuccess(
+        processedOnboardingCheckInMutations.get(input.idempotencyKey)!,
+        { propertyId: input.propertyId, idempotentReplay: true },
+      );
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to check in residents for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    if (!booking) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Booking record was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: booking belongs to a different property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const todayIso = getTodayIsoDate();
+    if (booking.bookingStatus === "CHECKED_IN") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Booking ${booking.bookingReference} is already Checked In. Duplicate check-in is blocked.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (
+      booking.bookingStatus === "CANCELLED" ||
+      booking.bookingStatus === "REJECTED" ||
+      booking.bookingStatus === "CHECKED_OUT" ||
+      booking.bookingStatus === "PENDING" ||
+      booking.bookingStatus === "INQUIRY"
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Cannot check in booking ${booking.bookingReference} in status ${booking.bookingStatus}.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (
+      booking.expectedMoveOutDate &&
+      booking.expectedMoveOutDate < todayIso
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Booking ${booking.bookingReference} expired on ${booking.expectedMoveOutDate} and cannot check in.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const resident = runtimeResidents.find(
+      (r) => r.sourceBookingId === booking.id && r.propertyId === input.propertyId,
+    );
+    if (!resident) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message:
+            "Verify and link the resident profile before completing final check-in.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (resident.residentStatus !== "RESERVED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Resident ${resident.residentReference} is currently ${resident.residentStatus} and cannot be checked in again.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const rec = upsertOnboardingRecord(booking.id, property.id);
+
+    const rejectedMandatory = rec.documents.filter(
+      (d) => d.isMandatory && d.status === "REJECTED",
+    );
+    if (rejectedMandatory.length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Check-in blocked: mandatory document(s) rejected (${rejectedMandatory.map((d) => d.label).join(", ")}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    const unverifiedMandatory = rec.documents.filter(
+      (d) => d.isMandatory && d.status !== "VERIFIED",
+    );
+    if (unverifiedMandatory.length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Verify all mandatory documents before check-in (${unverifiedMandatory.map((d) => d.label).join(", ")}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const allocationCheck = evaluateOnboardingRoomAllocation(booking, resident);
+    if (!allocationCheck.valid || !allocationCheck.room) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            allocationCheck.issue ??
+            "Room and bed allocation is invalid or unavailable for check-in.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!rec.roomAllocationVerified) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Complete Room & Bed Allocation verification step first.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const paymentSummary = buildOnboardingPaymentSummary(booking, resident);
+    if (paymentSummary.requiresManualReview) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            paymentSummary.financialWarnings[0] ??
+            "Resolve financial ledger discrepancies before completing check-in.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!rec.paymentReviewed) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Complete Payment & Deposit review verification step first.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const cleanActualCheckIn =
+      input.actualCheckInDate?.trim() || getTodayIsoDate();
+    if (!isValidCalendarIsoDate(cleanActualCheckIn)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Provide a valid actual check-in date (YYYY-MM-DD).",
+          fieldErrors: {
+            actualCheckInDate: ["Enter a valid calendar date (YYYY-MM-DD)."],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (
+      booking.expectedMoveOutDate &&
+      cleanActualCheckIn >= booking.expectedMoveOutDate
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Actual check-in date must precede expected move-out date (${booking.expectedMoveOutDate}).`,
+          fieldErrors: {
+            actualCheckInDate: [
+              `Must be earlier than expected move-out (${booking.expectedMoveOutDate}).`,
+            ],
+          },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const normalizedChecklist: OwnerCheckInChecklistStateDto = {
+      residentIdentityVerified: Boolean(input.checklist.residentIdentityVerified),
+      requiredDocumentsReviewed: Boolean(input.checklist.requiredDocumentsReviewed),
+      bookingAndDateVerified: Boolean(input.checklist.bookingAndDateVerified),
+      roomBedAllocationConfirmed: Boolean(input.checklist.roomBedAllocationConfirmed),
+      paymentDepositReviewed: Boolean(input.checklist.paymentDepositReviewed),
+      keysAccessHandedOver: Boolean(input.checklist.keysAccessHandedOver),
+      finalCheckInConfirmed: Boolean(input.checklist.finalCheckInConfirmed),
+    };
+    const missingItems = findMissingCheckInChecklistLabels(normalizedChecklist);
+    if (missingItems.length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Complete all 7 mandatory check-in checklist items (${missingItems.length} remaining: ${missingItems[0]}).`,
+          fieldErrors: { checklist: missingItems },
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const room = allocationCheck.room;
+    const bookingSnapshot = cloneData(booking);
+    const residentSnapshot = cloneData(resident);
+    const roomSnapshot = cloneData(room);
+    const onboardingSnapshot = cloneData(rec);
+
+    const nowIso = new Date().toISOString();
+    const actorLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const cleanNote = input.internalOwnerNote?.trim() || undefined;
+
+    try {
+      // Step 1: Activate resident stay & actual check-in date (without touching Finance!)
+      const prevResidentStatus = resident.residentStatus;
+      resident.residentStatus = "ACTIVE";
+      resident.moveInDate = cleanActualCheckIn;
+      resident.assignedRoomId = booking.assignedRoomId;
+      resident.assignedRoomNo = booking.assignedRoomNo;
+      resident.assignedBedId = booking.assignedBedId;
+      resident.assignedBedLabel = booking.assignedBedLabel;
+      resident.assignedBedCode = booking.assignedBedCode;
+      resident.updatedAtIso = nowIso;
+      resident.activityLog.push({
+        id: `res_act_ci_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel,
+        action: `Check-in completed via onboarding (${rec.onboardingReference})`,
+        fromStatus: prevResidentStatus,
+        toStatus: "ACTIVE",
+        note: [
+          `Actual check-in: ${cleanActualCheckIn}`,
+          `${booking.assignedRoomNo}${booking.assignedBedLabel ? ` · ${booking.assignedBedLabel}` : ""}`,
+          cleanNote,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      });
+
+      if (input.simulateFailure) {
+        throw new Error(
+          "Simulated atomic onboarding check-in failure mid-transaction.",
+        );
+      }
+
+      // Step 2: Synchronize physical room/bed occupancy -> OCCUPIED
+      if (booking.occupancyMode === "EXCLUSIVE_ROOM") {
+        for (const bed of room.beds) {
+          if (bed.state === "BLOCKED") {
+            throw new Error("Blocked bed found during exclusive check-in.");
+          }
+          bed.state = "OCCUPIED";
+        }
+      } else {
+        const bed = room.beds.find((b) => b.id === booking.assignedBedId);
+        if (!bed || bed.state === "BLOCKED" || bed.state === "OCCUPIED") {
+          throw new Error("Assigned bed unavailable during atomic check-in.");
+        }
+        bed.state = "OCCUPIED";
+      }
+      recalculateRoomAvailableCount(room);
+
+      // Step 3: Update linked booking -> CHECKED_IN
+      const prevBookingStatus = booking.bookingStatus;
+      booking.bookingStatus = "CHECKED_IN";
+      booking.updatedAtIso = nowIso;
+      booking.activityLog.push({
+        id: `act_ci_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel,
+        action: "Guest checked in",
+        fromStatus: prevBookingStatus,
+        toStatus: "CHECKED_IN",
+        note: `Completed via Onboarding ${rec.onboardingReference} (${cleanActualCheckIn}). Bed marked Occupied.`,
+      });
+
+      // Step 4: Finalize onboarding metadata & internal audit trail
+      rec.residentId = resident.id;
+      rec.bookingVerified = true;
+      rec.residentInfoVerified = true;
+      rec.roomAllocationVerified = true;
+      rec.paymentReviewed = true;
+      rec.checklist = normalizedChecklist;
+      rec.actualCheckInDate = cleanActualCheckIn;
+      rec.internalOwnerNote = cleanNote;
+      rec.checkInCompletedAtIso = nowIso;
+      rec.checkInCompletedBy = actorLabel;
+
+      persistRuntimeRooms();
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeOnboardingRecords();
+
+      const resultDto = buildOnboardingSummaryItem(booking, property.name);
+      if (input.idempotencyKey) {
+        processedOnboardingCheckInMutations.set(
+          input.idempotencyKey,
+          cloneData(resultDto),
+        );
+      }
+
+      return buildSuccess(resultDto, { propertyId: property.id });
+    } catch {
+      Object.assign(booking, bookingSnapshot);
+      Object.assign(resident, residentSnapshot);
+      Object.assign(room, roomSnapshot);
+      Object.assign(rec, onboardingSnapshot);
+
+      persistRuntimeRooms();
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeOnboardingRecords();
+
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Check-in could not be completed and was rolled back atomically. Booking, resident, room/bed, and onboarding state remain unchanged — please retry.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 }

@@ -3,11 +3,14 @@ import type {
   AddResidentServiceFollowUpInput,
   AddServiceRequestWorkNoteInput,
   AssignServiceRequestStaffInput,
+  CancelOwnerCheckoutInput,
   CmsGalleryAssetDto,
   CmsHomepageContentRecordDto,
   CmsPropertyContentRecordDto,
   CmsRoomCategoryPresentationDto,
   CmsSeoMetadataDto,
+  CompleteOnboardingCheckInInput,
+  CompleteOwnerCheckoutInput,
   CreateOwnerBookingInput,
   CreateOwnerMealSubscriptionInput,
   CreateOwnerServiceRequestInput,
@@ -20,6 +23,10 @@ import type {
   OwnerBookingDto,
   OwnerBookingListResultDto,
   OwnerBookingQueryParams,
+  OwnerCheckoutEligibilityDto,
+  OwnerCheckoutFilterStatus,
+  OwnerCheckoutListResultDto,
+  OwnerCheckoutSummaryItemDto,
   OwnerCmsWorkspaceDto,
   OwnerDashboardSummaryDto,
   OwnerExpenseRecordDto,
@@ -32,11 +39,16 @@ import type {
   OwnerInventoryTransactionDto,
   OwnerMealAttendanceDto,
   OwnerMealPlanDto,
+  OwnerMealRequestListResultDto,
   OwnerMealScheduleEntryDto,
   OwnerMealSubscriptionDto,
   OwnerMealsQueryParams,
   OwnerMealsWorkspaceResultDto,
+  OwnerMoveOutRequestListResultDto,
   OwnerNotificationPreferencesDto,
+  OwnerOnboardingFilterStatus,
+  OwnerOnboardingListResultDto,
+  OwnerOnboardingSummaryItemDto,
   OwnerOperationalSettingsDto,
   OwnerPaymentRecordDto,
   OwnerPhysicalRoomDto,
@@ -45,8 +57,11 @@ import type {
   OwnerPublicInquiryDto,
   OwnerReportsQueryParams,
   OwnerReportsWorkspaceDto,
+  OwnerRequestReviewFilterStatus,
   OwnerResidentDto,
   OwnerResidentListResultDto,
+  OwnerResidentMealRequestViewDto,
+  OwnerResidentMoveOutRequestViewDto,
   OwnerResidentQueryParams,
   OwnerRoomInventoryQueryParams,
   OwnerRoomInventoryResultDto,
@@ -81,6 +96,8 @@ import type {
   ResidentServiceRequestDto,
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
+  ReviewOwnerMealRequestInput,
+  ReviewOwnerMoveOutRequestInput,
   RoomCatalogItemDto,
   SaveCmsAmenitiesDraftInput,
   SaveCmsGalleryAssetInput,
@@ -89,7 +106,9 @@ import type {
   SaveCmsRoomCategoryDraftInput,
   SaveCmsSeoDraftInput,
   SaveDynamicMasterOptionInput,
+  SaveOwnerCheckoutProgressInput,
   SaveMealScheduleEntryInput,
+  SaveOnboardingChecklistInput,
   SaveOwnerExpenseInput,
   SaveOwnerGeneralPreferencesInput,
   SaveOwnerInventoryItemInput,
@@ -110,9 +129,13 @@ import type {
   TransitionStaffStatusInput,
   UnpublishCmsPropertyInput,
   UpdatePropertyMealConfigInput,
+  UpdateOnboardingDocumentInput,
   UpdateResidentSelfProfileInput,
   UpdateServiceRequestPriorityInput,
   UserSessionDto,
+  VerifyOnboardingAllocationInput,
+  VerifyOnboardingPaymentInput,
+  VerifyOnboardingResidentInput,
 } from "@/types/entities";
 
 export interface IPropertyRepository {
@@ -192,6 +215,69 @@ export interface IResidentRepository {
   transitionResidentStatus(
     input: TransitionResidentStatusInput,
   ): Promise<ApiResponse<OwnerResidentDto>>;
+  listOwnerMoveOutRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMoveOutRequestListResultDto>>;
+  reviewMoveOutRequest(
+    input: ReviewOwnerMoveOutRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMoveOutRequestViewDto>>;
+  listOwnerCheckouts(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerCheckoutFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerCheckoutListResultDto>>;
+  getResidentCheckoutDetail(
+    propertyId: string,
+    requestId: string,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>>;
+  checkResidentCheckoutEligibility(
+    propertyId: string,
+    residentId: string,
+  ): Promise<ApiResponse<OwnerCheckoutEligibilityDto>>;
+  initiateOrSaveCheckoutChecklist(
+    input: SaveOwnerCheckoutProgressInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>>;
+  completeResidentCheckout(
+    input: CompleteOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>>;
+  cancelResidentCheckout(
+    input: CancelOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>>;
+  listOwnerOnboarding(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerOnboardingFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerOnboardingListResultDto>>;
+  getOnboardingDetail(
+    propertyId: string,
+    bookingId: string,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  verifyOrLinkOnboardingResident(
+    input: VerifyOnboardingResidentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  updateOnboardingDocument(
+    input: UpdateOnboardingDocumentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  verifyOnboardingRoomAllocation(
+    input: VerifyOnboardingAllocationInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  verifyOnboardingPayment(
+    input: VerifyOnboardingPaymentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  saveOnboardingCheckInChecklist(
+    input: SaveOnboardingChecklistInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  completeOnboardingCheckIn(
+    input: CompleteOnboardingCheckInInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
 }
 
 export interface IStaffRepository {
@@ -311,6 +397,16 @@ export interface IMealsRepository {
   recordMealAttendance(
     input: RecordMealAttendanceInput,
   ): Promise<ApiResponse<OwnerMealAttendanceDto>>;
+  listOwnerResidentMealRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMealRequestListResultDto>>;
+  reviewResidentMealRequest(
+    input: ReviewOwnerMealRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMealRequestViewDto>>;
 }
 
 export interface IReportsRepository {
@@ -397,6 +493,9 @@ export interface IResidentPortalRepository {
   getStayDetails(): Promise<ApiResponse<ResidentStayDetailsDto>>;
   requestMoveOutNotice(
     input: RequestResidentMoveOutNoticeInput,
+  ): Promise<ApiResponse<ResidentMoveOutRequestDto>>;
+  cancelPendingMoveOutRequest(
+    requestId: string,
   ): Promise<ApiResponse<ResidentMoveOutRequestDto>>;
   getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>>;
   getServiceRequestsWorkspace(): Promise<ApiResponse<ResidentServiceRequestsWorkspaceDto>>;

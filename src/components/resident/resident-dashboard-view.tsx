@@ -156,16 +156,34 @@ export function ResidentDashboardView() {
           </CardHeader>
           <CardContent className="space-y-2.5 text-sm">
             <div className="flex items-center justify-between border-b border-border py-2">
-              <span className="text-muted-foreground">Move-in date</span>
+              <span className="text-muted-foreground">
+                {stay.actualCheckInDate ? "Actual check-in date" : "Move-in date"}
+              </span>
               <span className="font-semibold text-foreground">
-                {formatDateLabel(stay.moveInDate)}
+                {formatDateLabel(stay.actualCheckInDate ?? stay.moveInDate)}
               </span>
             </div>
+            {stay.onboardingStatusLabel && (
+              <div className="flex items-center justify-between border-b border-border py-2">
+                <span className="text-muted-foreground">Onboarding status</span>
+                <span className="font-semibold text-foreground">
+                  {stay.onboardingStatusLabel}
+                </span>
+              </div>
+            )}
             {stay.expectedMoveOutDate && (
               <div className="flex items-center justify-between border-b border-border py-2">
                 <span className="text-muted-foreground">Expected move-out</span>
                 <span className="font-semibold text-foreground">
                   {formatDateLabel(stay.expectedMoveOutDate)}
+                </span>
+              </div>
+            )}
+            {stay.actualMoveOutDate && (
+              <div className="flex items-center justify-between border-b border-border py-2">
+                <span className="text-muted-foreground">Actual checkout date</span>
+                <span className="font-semibold text-foreground">
+                  {formatDateLabel(stay.actualMoveOutDate)}
                 </span>
               </div>
             )}

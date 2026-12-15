@@ -176,7 +176,10 @@ export function ResidentMealsView() {
           <p className="mt-1 text-sm text-muted-foreground">{data.mealPolicyNote}</p>
         </div>
 
-        {!sub && data.availablePlans.length > 0 && !pendingRequest && (
+        {!sub &&
+          data.availablePlans.length > 0 &&
+          !pendingRequest &&
+          data.canSubmitOperationalRequests && (
           <Button
             variant="primary"
             onClick={() =>
@@ -192,6 +195,15 @@ export function ResidentMealsView() {
           </Button>
         )}
       </div>
+
+      {!data.canSubmitOperationalRequests && (
+        <div className="flex items-start gap-2.5 rounded-[14px] border border-border bg-muted/45 p-3.5 text-xs text-muted-foreground">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <span>
+            Stay status is <strong className="text-foreground">{data.residentStatus}</strong>. Meal history remains readable, while new enrollment, pause, resume, and cancellation requests are closed.
+          </span>
+        </div>
+      )}
 
       {/* Pending Owner Review Notice */}
       {pendingRequest && (
@@ -255,7 +267,7 @@ export function ResidentMealsView() {
                   )}
                 </div>
 
-                {!pendingRequest && (
+                {!pendingRequest && data.canSubmitOperationalRequests && (
                   <div className="flex flex-wrap gap-2">
                     {sub.status === "ACTIVE" && (
                       <Button
@@ -329,7 +341,7 @@ export function ResidentMealsView() {
                     <span className="staynest-money text-sm font-extrabold text-foreground">
                       {formatWholeMoney(plan.monthlyPrice)}
                     </span>
-                    {!sub && !pendingRequest && (
+                    {!sub && !pendingRequest && data.canSubmitOperationalRequests && (
                       <Button
                         size="sm"
                         variant="outline"
@@ -427,6 +439,37 @@ export function ResidentMealsView() {
           )}
         </CardContent>
       </Card>
+
+      {data.mealRequests.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Submitted Meal Change Requests</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {data.mealRequests.map((req) => (
+              <div
+                key={req.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-border bg-card px-3.5 py-2.5 text-sm"
+              >
+                <div>
+                  <p className="font-semibold text-foreground">
+                    <span className="font-mono text-xs text-primary">{req.requestReference}</span> ·{" "}
+                    {req.requestType}
+                    {req.mealPlanName ? ` (${req.mealPlanName})` : ""}
+                  </p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">{req.reason}</p>
+                  {req.reviewedAtIso && (
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      Reviewed: {formatDateLabel(req.reviewedAtIso.slice(0, 10))}
+                    </p>
+                  )}
+                </div>
+                <StatusBadge status={req.status} />
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {reqModalState.open && (
         <ResidentMealRequestDialog

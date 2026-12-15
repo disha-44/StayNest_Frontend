@@ -29,6 +29,7 @@ import { MealAttendanceDialog } from "@/components/owner/meal-attendance-dialog"
 import { MealPlanDialog } from "@/components/owner/meal-plan-dialog";
 import { MealScheduleDialog } from "@/components/owner/meal-schedule-dialog";
 import { MealSubscriptionDialog } from "@/components/owner/meal-subscription-dialog";
+import { OwnerMealRequestsTab } from "@/components/owner/resident-request-review-dialogs";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { DataTable, type DataTableColumn } from "@/components/tables/data-table";
 import { Badge } from "@/components/ui/badge";
@@ -71,6 +72,8 @@ import {
   type OwnerMealScheduleEntryDto,
   type OwnerMealSubscriptionDto,
   type OwnerMealsWorkspaceResultDto,
+  type OwnerMealRequestListResultDto,
+  type OwnerRequestReviewFilterStatus,
 } from "@/modules/meals";
 
 export function MealsWorkspace() {
@@ -83,8 +86,13 @@ function MealsWorkspaceContent() {
   const { notify } = useToast();
 
   const [activeTab, setActiveTab] = React.useState<
-    "schedule" | "plans" | "subscriptions" | "attendance"
+    "schedule" | "plans" | "subscriptions" | "attendance" | "requests"
   >("schedule");
+  const [mealReqStatusFilter, setMealReqStatusFilter] =
+    React.useState<OwnerRequestReviewFilterStatus>("ALL");
+  const [mealReqSearch, setMealReqSearch] = React.useState("");
+  const [mealRequestsData, setMealRequestsData] =
+    React.useState<OwnerMealRequestListResultDto | null>(null);
 
   // Schedule filters
   const [scheduleSearch, setScheduleSearch] = React.useState("");
@@ -141,18 +149,27 @@ function MealsWorkspaceContent() {
       setIsLoading(true);
       setLoadError(null);
       try {
-        const res = await mealsService.getOwnerMealsWorkspace({
-          propertyId: selectedPropertyId,
-          scheduleSearch: scheduleSearch.trim() || undefined,
-          scheduleDate: scheduleDate || undefined,
-          scheduleSlot,
-          scheduleStatus,
-          subscriptionSearch: subSearch.trim() || undefined,
-          subscriptionStatus: subStatus,
-          attendanceDate: attDate || undefined,
-          attendanceSlot: attSlot,
-        });
+        const [res, reqRes] = await Promise.all([
+          mealsService.getOwnerMealsWorkspace({
+            propertyId: selectedPropertyId,
+            scheduleSearch: scheduleSearch.trim() || undefined,
+            scheduleDate: scheduleDate || undefined,
+            scheduleSlot,
+            scheduleStatus,
+            subscriptionSearch: subSearch.trim() || undefined,
+            subscriptionStatus: subStatus,
+            attendanceDate: attDate || undefined,
+            attendanceSlot: attSlot,
+          }),
+          mealsService.listOwnerResidentMealRequests(selectedPropertyId, {
+            search: mealReqSearch.trim() || undefined,
+            status: mealReqStatusFilter,
+          }),
+        ]);
         if (cancelled) return;
+        if (reqRes.success) {
+          setMealRequestsData(reqRes.data);
+        }
         if (!res.success) {
           setLoadError(res.error.message);
           return;
@@ -187,6 +204,8 @@ function MealsWorkspaceContent() {
     subStatus,
     attDate,
     attSlot,
+    mealReqSearch,
+    mealReqStatusFilter,
     reloadToken,
   ]);
 
@@ -576,46 +595,97 @@ function MealsWorkspaceContent() {
           onRetry={() => setReloadToken((n) => n + 1)}
         />
       ) : config && !config.mealsServiceEnabled ? (
-        <Card className="border-[#E4E3EA]">
-          <CardContent className="flex flex-col items-center justify-center py-14 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#F7F6F2] text-[#5B6074]">
-              <PauseCircle className="h-6 w-6" />
-            </div>
-            <h2 className="mt-4 font-heading text-lg font-semibold text-[#191B32]">
-              In-house meal service is not active for {activeProperty?.name}
-            </h2>
-            <p className="mt-1.5 max-w-lg text-sm text-[#5B6074]">
-              Not every StayNest property offers meal catering. Room-only stays do not display fabricated weekly menus, subscriptions, or meal counts. Enable in-house dining above or below to manage menus and plans.
-            </p>
-            <Button
-              type="button"
-              className="mt-5"
-              onClick={handleToggleMealService}
-              disabled={isTogglingService}
-            >
-              <Power className="mr-1.5 h-4 w-4" />
-              Enable Meal Service for {activeProperty?.name}
-            </Button>
-          </CardContent>
-        </Card>
+        <div className="space-y-4">
+          <Card className="border-[#E4E3EA]">
+            <CardContent className="flex flex-col items-center justify-center py-14 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#F7F6F2] text-[#5B6074]">
+                <PauseCircle className="h-6 w-6" />
+              </div>
+              <h2 className="mt-4 font-heading text-lg font-semibold text-[#191B32]">
+                In-house meal service is not active for {activeProperty?.name}
+              </h2>
+              <p className="mt-1.5 max-w-lg text-sm text-[#5B6074]">
+                Not every StayNest property offers meal catering. Room-only stays do not display fabricated weekly menus, subscriptions, or meal counts. Enable in-house dining above or below to manage menus and plans.
+              </p>
+              <Button
+                type="button"
+                className="mt-5"
+                onClick={handleToggleMealService}
+                disabled={isTogglingService}
+              >
+                <Power className="mr-1.5 h-4 w-4" />
+                Enable Meal Service for {activeProperty?.name}
+              </Button>
+            </CardContent>
+          </Card>
+
+          {mealRequestsData && mealRequestsData.items.length > 0 && (
+            <OwnerMealRequestsTab
+              propertyId={selectedPropertyId}
+              data={mealRequestsData}
+              statusFilter={mealReqStatusFilter}
+              searchText={mealReqSearch}
+              onStatusFilterChange={setMealReqStatusFilter}
+              onSearchTextChange={setMealReqSearch}
+              onReviewed={() => setReloadToken((n) => n + 1)}
+            />
+          )}
+        </div>
       ) : (
-        <Tabs
-          value={activeTab}
-          onValueChange={(val) =>
-            setActiveTab(
-              val as "schedule" | "plans" | "subscriptions" | "attendance",
-            )
-          }
-          className="space-y-4"
-        >
-          <TabsList className="flex flex-wrap">
-            <TabsTrigger value="schedule">Menu Schedule</TabsTrigger>
-            <TabsTrigger value="plans">Meal Plans</TabsTrigger>
-            <TabsTrigger value="subscriptions">
-              Resident Subscriptions
-            </TabsTrigger>
-            <TabsTrigger value="attendance">Meal Attendance</TabsTrigger>
-          </TabsList>
+        <div className="space-y-4">
+          {(mealRequestsData?.pendingCount ?? 0) > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50/80 px-4 py-3 text-xs">
+              <div className="flex items-start gap-2.5">
+                <Clock className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                <div>
+                  <p className="font-semibold text-[#191B32]">
+                    {mealRequestsData?.pendingCount} resident meal subscription{" "}
+                    {mealRequestsData?.pendingCount === 1
+                      ? "request awaits"
+                      : "requests await"}{" "}
+                    Owner approval
+                  </p>
+                  <p className="mt-0.5 text-[#5B6074]">
+                    Approving applies plan changes directly without fabricating meal attendance or Finance charges.
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setActiveTab("requests")}
+              >
+                Review meal requests ({mealRequestsData?.pendingCount})
+              </Button>
+            </div>
+          )}
+
+          <Tabs
+            value={activeTab}
+            onValueChange={(val) =>
+              setActiveTab(
+                val as
+                  | "schedule"
+                  | "plans"
+                  | "subscriptions"
+                  | "attendance"
+                  | "requests",
+              )
+            }
+            className="space-y-4"
+          >
+            <TabsList className="flex flex-wrap">
+              <TabsTrigger value="schedule">Menu Schedule</TabsTrigger>
+              <TabsTrigger value="plans">Meal Plans</TabsTrigger>
+              <TabsTrigger value="subscriptions">
+                Resident Subscriptions
+              </TabsTrigger>
+              <TabsTrigger value="attendance">Meal Attendance</TabsTrigger>
+              <TabsTrigger value="requests">
+                Resident Requests ({mealRequestsData?.pendingCount ?? 0})
+              </TabsTrigger>
+            </TabsList>
 
           {/* TAB 1: MENU SCHEDULE */}
           <TabsContent value="schedule" className="space-y-4">
@@ -1133,7 +1203,21 @@ function MealsWorkspaceContent() {
               </>
             )}
           </TabsContent>
+
+          {/* TAB 5: RESIDENT MEAL REQUESTS */}
+          <TabsContent value="requests">
+            <OwnerMealRequestsTab
+              propertyId={selectedPropertyId}
+              data={mealRequestsData}
+              statusFilter={mealReqStatusFilter}
+              searchText={mealReqSearch}
+              onStatusFilterChange={setMealReqStatusFilter}
+              onSearchTextChange={setMealReqSearch}
+              onReviewed={() => setReloadToken((n) => n + 1)}
+            />
+          </TabsContent>
         </Tabs>
+        </div>
       )}
 
       {/* Dialogs */}

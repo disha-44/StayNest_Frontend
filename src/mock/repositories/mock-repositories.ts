@@ -831,7 +831,12 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
     hydrateRuntimeStore();
     const demoIds = new Set(["res_1001", "res_1003", "res_1002", "res_2001"]);
     const accounts: ResidentDemoAccountDto[] = runtimeResidents
-      .filter((r) => demoIds.has(r.id) && r.residentStatus !== "CANCELLED")
+      .filter(
+        (r) =>
+          (demoIds.has(r.id) ||
+            (r.origin === "BOOKING" && r.residentStatus === "ACTIVE")) &&
+          r.residentStatus !== "CANCELLED",
+      )
       .map((r) => {
         const parts = r.fullName.trim().split(/\s+/);
         const initials =

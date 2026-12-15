@@ -104,3 +104,88 @@ export const residentProfileFormSchema = z.object({
 });
 
 export type ResidentProfileFormValues = z.infer<typeof residentProfileFormSchema>;
+
+export const ownerRequestDecisionSchema = z.object({
+  decisionNote: z
+    .string()
+    .trim()
+    .max(300, "Decision note must be at most 300 characters.")
+    .optional(),
+});
+
+export type OwnerRequestDecisionFormValues = z.infer<typeof ownerRequestDecisionSchema>;
+
+export const ownerCheckoutFormSchema = z.object({
+  actualCheckoutDate: z
+    .string()
+    .trim()
+    .refine(isValidCalendarIsoDate, { message: "Enter a valid checkout date (YYYY-MM-DD)." }),
+  roomConditionGrade: z.enum(["GOOD", "MINOR_WEAR", "NEEDS_MAINTENANCE"], {
+    message: "Select the recorded room condition.",
+  }),
+  inspectionNote: z
+    .string()
+    .trim()
+    .max(500, "Inspection note must be at most 500 characters.")
+    .optional(),
+});
+
+export type OwnerCheckoutFormValues = z.infer<typeof ownerCheckoutFormSchema>;
+
+export const onboardingDocumentReviewSchema = z.object({
+  status: z.enum(["NOT_SUBMITTED", "SUBMITTED", "VERIFIED", "REJECTED"]),
+  reviewNote: z
+    .string()
+    .trim()
+    .max(300, "Document review note must be at most 300 characters.")
+    .optional(),
+});
+
+export type OnboardingDocumentReviewFormValues = z.infer<
+  typeof onboardingDocumentReviewSchema
+>;
+
+export const onboardingCheckInSchema = z.object({
+  actualCheckInDate: z
+    .string()
+    .trim()
+    .refine(isValidCalendarIsoDate, { message: "Enter a valid check-in date (YYYY-MM-DD)." }),
+  internalOwnerNote: z
+    .string()
+    .trim()
+    .max(500, "Internal check-in note must be at most 500 characters.")
+    .optional(),
+});
+
+export type OnboardingCheckInFormValues = z.infer<typeof onboardingCheckInSchema>;
+
+export const residentRenewalRequestSchema = z.object({
+  requestedNewEndDate: z
+    .string()
+    .trim()
+    .refine(isValidCalendarIsoDate, { message: "Enter a valid calendar date (YYYY-MM-DD)." }),
+  note: z
+    .string()
+    .trim()
+    .max(300, "Message must be at most 300 characters.")
+    .optional(),
+});
+
+export type ResidentRenewalRequestFormValues = z.infer<
+  typeof residentRenewalRequestSchema
+>;
+
+export const ownerRenewalReviewSchema = z.object({
+  rejectionReason: z
+    .string()
+    .trim()
+    .max(300, "Rejection reason must be at most 300 characters.")
+    .optional(),
+  internalOwnerNote: z
+    .string()
+    .trim()
+    .max(500, "Internal owner note must be at most 500 characters.")
+    .optional(),
+});
+
+export type OwnerRenewalReviewFormValues = z.infer<typeof ownerRenewalReviewSchema>;

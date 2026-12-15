@@ -26,6 +26,9 @@ import { CardSkeleton } from "@/components/feedback/skeleton";
 import { useToast } from "@/components/feedback/toast";
 import { ResidentDetailsDrawer } from "@/components/owner/resident-details-drawer";
 import { ResidentFormDialog } from "@/components/owner/resident-form-dialog";
+import { OwnerCheckoutTab } from "@/components/owner/resident-checkout-workspace";
+import { OwnerOnboardingCheckInTab } from "@/components/owner/resident-onboarding-checkin-workspace";
+import { OwnerMoveOutRequestsTab } from "@/components/owner/resident-request-review-dialogs";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { DataTable, type DataTableColumn } from "@/components/tables/data-table";
 import { Pagination } from "@/components/tables/pagination";
@@ -45,6 +48,12 @@ import { formatDateLabel, formatMoney } from "@/lib/utils/format";
 import {
   residentService,
   type OwnerBookingDto,
+  type OwnerCheckoutFilterStatus,
+  type OwnerCheckoutListResultDto,
+  type OwnerMoveOutRequestListResultDto,
+  type OwnerOnboardingFilterStatus,
+  type OwnerOnboardingListResultDto,
+  type OwnerRequestReviewFilterStatus,
   type OwnerResidentDto,
   type OwnerResidentListResultDto,
   type OwnerResidentSortOption,
@@ -60,9 +69,25 @@ export function ResidentsWorkspace() {
   const searchParams = useSearchParams();
   const onboardBookingParam = searchParams.get("onboardBookingId");
 
-  const [activeTab, setActiveTab] = React.useState<"residents" | "onboarding">(
-    "residents",
-  );
+  const [activeTab, setActiveTab] = React.useState<
+    "residents" | "onboarding" | "check-in" | "move-out-requests" | "checkout"
+  >("residents");
+  const [onboardingCheckInStatusFilter, setOnboardingCheckInStatusFilter] =
+    React.useState<OwnerOnboardingFilterStatus>("ALL");
+  const [onboardingCheckInSearchText, setOnboardingCheckInSearchText] =
+    React.useState("");
+  const [onboardingCheckInData, setOnboardingCheckInData] =
+    React.useState<OwnerOnboardingListResultDto | null>(null);
+  const [moveOutStatusFilter, setMoveOutStatusFilter] =
+    React.useState<OwnerRequestReviewFilterStatus>("ALL");
+  const [moveOutSearchText, setMoveOutSearchText] = React.useState("");
+  const [moveOutRequestsData, setMoveOutRequestsData] =
+    React.useState<OwnerMoveOutRequestListResultDto | null>(null);
+  const [checkoutStatusFilter, setCheckoutStatusFilter] =
+    React.useState<OwnerCheckoutFilterStatus>("ALL");
+  const [checkoutSearchText, setCheckoutSearchText] = React.useState("");
+  const [checkoutsData, setCheckoutsData] =
+    React.useState<OwnerCheckoutListResultDto | null>(null);
   const [searchText, setSearchText] = React.useState("");
   const [statusFilter, setStatusFilter] = React.useState<
     OwnerResidentStatus | "ALL"
@@ -107,8 +132,8 @@ export function ResidentsWorkspace() {
   React.useEffect(() => {
     let active = true;
 
-    residentService
-      .listOwnerResidents({
+    Promise.all([
+      residentService.listOwnerResidents({
         propertyId,
         search: searchText || undefined,
         residentStatus: statusFilter,
@@ -121,9 +146,30 @@ export function ResidentsWorkspace() {
         sort: sortOption,
         page,
         pageSize: DEFAULT_PAGE_SIZE,
-      })
-      .then((res) => {
+      }),
+      residentService.listOwnerMoveOutRequests(propertyId, {
+        search: moveOutSearchText || undefined,
+        status: moveOutStatusFilter,
+      }),
+      residentService.listOwnerCheckouts(propertyId, {
+        search: checkoutSearchText || undefined,
+        status: checkoutStatusFilter,
+      }),
+      residentService.listOwnerOnboarding(propertyId, {
+        search: onboardingCheckInSearchText || undefined,
+        status: onboardingCheckInStatusFilter,
+      }),
+    ]).then(([res, morRes, coRes, onbRes]) => {
         if (!active) return;
+        if (morRes.success) {
+          setMoveOutRequestsData(morRes.data);
+        }
+        if (coRes.success) {
+          setCheckoutsData(coRes.data);
+        }
+        if (onbRes.success) {
+          setOnboardingCheckInData(onbRes.data);
+        }
         setRequestId(res.requestId);
         if (!res.success) {
           setErrorMessage(
@@ -182,6 +228,12 @@ export function ResidentsWorkspace() {
     refreshToken,
     currentQueryKey,
     onboardBookingParam,
+    moveOutSearchText,
+    moveOutStatusFilter,
+    checkoutSearchText,
+    checkoutStatusFilter,
+    onboardingCheckInSearchText,
+    onboardingCheckInStatusFilter,
   ]);
 
   const handleResetFilters = () => {
@@ -542,17 +594,102 @@ export function ResidentsWorkspace() {
         </div>
       )}
 
+      {(moveOutRequestsData?.pendingCount ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-amber-300 bg-amber-50/75 px-4 py-3 text-xs">
+          <div className="flex items-start gap-2.5">
+            <CalendarClock
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-semibold text-[#191B32]">
+                {moveOutRequestsData?.pendingCount} resident move-out notice{" "}
+                {moveOutRequestsData?.pendingCount === 1
+                  ? "request awaits"
+                  : "requests await"}{" "}
+                Owner review
+              </p>
+              <p className="mt-0.5 text-[#5B6074]">
+                Approving updates notice status only — occupied beds stay protected until check-out completion.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setActiveTab("move-out-requests")}
+          >
+            Review move-out requests ({moveOutRequestsData?.pendingCount})
+          </Button>
+        </div>
+      )}
+
+      {(checkoutsData ? checkoutsData.awaitingCount + checkoutsData.inProgressCount : 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-primary/25 bg-[#EEECFF]/60 px-4 py-3 text-xs">
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2
+              className="mt-0.5 h-4 w-4 shrink-0 text-primary"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-semibold text-[#191B32]">
+                {(checkoutsData?.awaitingCount ?? 0) + (checkoutsData?.inProgressCount ?? 0)}{" "}
+                approved move-out{(checkoutsData?.awaitingCount ?? 0) + (checkoutsData?.inProgressCount ?? 0) === 1 ? " is" : "s are"} queued in Move-Out &amp; Checkout
+              </p>
+              <p className="mt-0.5 text-[#5B6074]">
+                Complete inspection checks and financial review to mark MOVED_OUT and release occupied beds cleanly.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="primary"
+            onClick={() => setActiveTab("checkout")}
+          >
+            Open checkout queue ({(checkoutsData?.awaitingCount ?? 0) + (checkoutsData?.inProgressCount ?? 0)})
+          </Button>
+        </div>
+      )}
+
       {/* Main Tabs */}
       <Tabs
         value={activeTab}
-        onValueChange={(v) => setActiveTab(v as "residents" | "onboarding")}
+        onValueChange={(v) =>
+          setActiveTab(
+            v as
+              | "residents"
+              | "onboarding"
+              | "check-in"
+              | "move-out-requests"
+              | "checkout",
+          )
+        }
       >
-        <TabsList>
+        <TabsList className="flex flex-wrap">
           <TabsTrigger value="residents">
             Residents directory ({pagination?.totalItems ?? summary?.totalResidents ?? 0})
           </TabsTrigger>
           <TabsTrigger value="onboarding">
             Onboarding queue ({eligibleBookings.length})
+          </TabsTrigger>
+          <TabsTrigger value="check-in">
+            Onboarding &amp; Check-In (
+            {(onboardingCheckInData?.awaitingCount ?? 0) +
+              (onboardingCheckInData?.documentsPendingCount ?? 0) +
+              (onboardingCheckInData?.paymentReviewCount ?? 0) +
+              (onboardingCheckInData?.readyForCheckInCount ?? 0)}
+            )
+          </TabsTrigger>
+          <TabsTrigger value="move-out-requests">
+            Move-out requests ({moveOutRequestsData?.pendingCount ?? 0})
+          </TabsTrigger>
+          <TabsTrigger value="checkout">
+            Move-Out &amp; Checkout (
+            {(checkoutsData?.awaitingCount ?? 0) +
+              (checkoutsData?.inProgressCount ?? 0)}
+            )
           </TabsTrigger>
         </TabsList>
 
@@ -959,6 +1096,45 @@ export function ResidentsWorkspace() {
               ))}
             </div>
           )}
+        </TabsContent>
+
+        <TabsContent value="check-in" className="mt-4">
+          <OwnerOnboardingCheckInTab
+            propertyId={propertyId}
+            data={onboardingCheckInData}
+            statusFilter={onboardingCheckInStatusFilter}
+            searchText={onboardingCheckInSearchText}
+            onStatusFilterChange={setOnboardingCheckInStatusFilter}
+            onSearchTextChange={setOnboardingCheckInSearchText}
+            onUpdated={() => setRefreshToken((n) => n + 1)}
+          />
+        </TabsContent>
+
+        <TabsContent value="move-out-requests" className="mt-4">
+          <OwnerMoveOutRequestsTab
+            propertyId={propertyId}
+            data={moveOutRequestsData}
+            statusFilter={moveOutStatusFilter}
+            searchText={moveOutSearchText}
+            onStatusFilterChange={setMoveOutStatusFilter}
+            onSearchTextChange={setMoveOutSearchText}
+            onReviewed={() => setRefreshToken((n) => n + 1)}
+          />
+        </TabsContent>
+
+        <TabsContent value="checkout" className="mt-4">
+          <OwnerCheckoutTab
+            propertyId={propertyId}
+            data={checkoutsData}
+            residentsInNoticeCount={
+              summary?.upcomingMoveOutsCount ?? 0
+            }
+            statusFilter={checkoutStatusFilter}
+            searchText={checkoutSearchText}
+            onStatusFilterChange={setCheckoutStatusFilter}
+            onSearchTextChange={setCheckoutSearchText}
+            onUpdated={() => setRefreshToken((n) => n + 1)}
+          />
         </TabsContent>
       </Tabs>
 

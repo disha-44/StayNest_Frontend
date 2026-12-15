@@ -39,11 +39,14 @@ import type {
   AddResidentServiceFollowUpInput,
   AddServiceRequestWorkNoteInput,
   AssignServiceRequestStaffInput,
+  CancelOwnerCheckoutInput,
   CmsGalleryAssetDto,
   CmsHomepageContentRecordDto,
   CmsPropertyContentRecordDto,
   CmsRoomCategoryPresentationDto,
   CmsSeoMetadataDto,
+  CompleteOnboardingCheckInInput,
+  CompleteOwnerCheckoutInput,
   CreateOwnerBookingInput,
   CreateOwnerMealSubscriptionInput,
   CreateOwnerServiceRequestInput,
@@ -57,6 +60,10 @@ import type {
   OwnerBookingDto,
   OwnerBookingListResultDto,
   OwnerBookingQueryParams,
+  OwnerCheckoutEligibilityDto,
+  OwnerCheckoutFilterStatus,
+  OwnerCheckoutListResultDto,
+  OwnerCheckoutSummaryItemDto,
   OwnerCmsWorkspaceDto,
   OwnerDashboardSummaryDto,
   OwnerExpenseRecordDto,
@@ -69,11 +76,16 @@ import type {
   OwnerInventoryTransactionDto,
   OwnerMealAttendanceDto,
   OwnerMealPlanDto,
+  OwnerMealRequestListResultDto,
   OwnerMealScheduleEntryDto,
   OwnerMealSubscriptionDto,
   OwnerMealsQueryParams,
   OwnerMealsWorkspaceResultDto,
+  OwnerMoveOutRequestListResultDto,
   OwnerNotificationPreferencesDto,
+  OwnerOnboardingFilterStatus,
+  OwnerOnboardingListResultDto,
+  OwnerOnboardingSummaryItemDto,
   OwnerOperationalSettingsDto,
   OwnerPaymentRecordDto,
   OwnerPhysicalRoomDto,
@@ -82,8 +94,11 @@ import type {
   OwnerPublicInquiryDto,
   OwnerReportsQueryParams,
   OwnerReportsWorkspaceDto,
+  OwnerRequestReviewFilterStatus,
   OwnerResidentDto,
   OwnerResidentListResultDto,
+  OwnerResidentMealRequestViewDto,
+  OwnerResidentMoveOutRequestViewDto,
   OwnerResidentQueryParams,
   OwnerRoomInventoryQueryParams,
   OwnerRoomInventoryResultDto,
@@ -117,6 +132,8 @@ import type {
   ResidentServiceRequestDto,
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
+  ReviewOwnerMealRequestInput,
+  ReviewOwnerMoveOutRequestInput,
   RoomCatalogItemDto,
   SaveCmsAmenitiesDraftInput,
   SaveCmsGalleryAssetInput,
@@ -125,7 +142,9 @@ import type {
   SaveCmsRoomCategoryDraftInput,
   SaveCmsSeoDraftInput,
   SaveDynamicMasterOptionInput,
+  SaveOwnerCheckoutProgressInput,
   SaveMealScheduleEntryInput,
+  SaveOnboardingChecklistInput,
   SaveOwnerExpenseInput,
   SaveOwnerGeneralPreferencesInput,
   SaveOwnerInventoryItemInput,
@@ -146,9 +165,13 @@ import type {
   TransitionStaffStatusInput,
   UnpublishCmsPropertyInput,
   UpdatePropertyMealConfigInput,
+  UpdateOnboardingDocumentInput,
   UpdateResidentSelfProfileInput,
   UpdateServiceRequestPriorityInput,
   UserSessionDto,
+  VerifyOnboardingAllocationInput,
+  VerifyOnboardingPaymentInput,
+  VerifyOnboardingResidentInput,
 } from "@/types/entities";
 
 /**
@@ -299,6 +322,101 @@ export const residentService = {
     input: TransitionResidentStatusInput,
   ): Promise<ApiResponse<OwnerResidentDto>> {
     return residentRepo.transitionResidentStatus(input);
+  },
+  listOwnerMoveOutRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMoveOutRequestListResultDto>> {
+    return residentRepo.listOwnerMoveOutRequests(propertyId, params);
+  },
+  reviewMoveOutRequest(
+    input: ReviewOwnerMoveOutRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMoveOutRequestViewDto>> {
+    return residentRepo.reviewMoveOutRequest(input);
+  },
+  listOwnerCheckouts(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerCheckoutFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerCheckoutListResultDto>> {
+    return residentRepo.listOwnerCheckouts(propertyId, params);
+  },
+  getResidentCheckoutDetail(
+    propertyId: string,
+    requestId: string,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    return residentRepo.getResidentCheckoutDetail(propertyId, requestId);
+  },
+  checkResidentCheckoutEligibility(
+    propertyId: string,
+    residentId: string,
+  ): Promise<ApiResponse<OwnerCheckoutEligibilityDto>> {
+    return residentRepo.checkResidentCheckoutEligibility(propertyId, residentId);
+  },
+  initiateOrSaveCheckoutChecklist(
+    input: SaveOwnerCheckoutProgressInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    return residentRepo.initiateOrSaveCheckoutChecklist(input);
+  },
+  completeResidentCheckout(
+    input: CompleteOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    return residentRepo.completeResidentCheckout(input);
+  },
+  cancelResidentCheckout(
+    input: CancelOwnerCheckoutInput,
+  ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
+    return residentRepo.cancelResidentCheckout(input);
+  },
+  listOwnerOnboarding(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerOnboardingFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerOnboardingListResultDto>> {
+    return residentRepo.listOwnerOnboarding(propertyId, params);
+  },
+  getOnboardingDetail(
+    propertyId: string,
+    bookingId: string,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.getOnboardingDetail(propertyId, bookingId);
+  },
+  verifyOrLinkOnboardingResident(
+    input: VerifyOnboardingResidentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.verifyOrLinkOnboardingResident(input);
+  },
+  updateOnboardingDocument(
+    input: UpdateOnboardingDocumentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.updateOnboardingDocument(input);
+  },
+  verifyOnboardingRoomAllocation(
+    input: VerifyOnboardingAllocationInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.verifyOnboardingRoomAllocation(input);
+  },
+  verifyOnboardingPayment(
+    input: VerifyOnboardingPaymentInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.verifyOnboardingPayment(input);
+  },
+  saveOnboardingCheckInChecklist(
+    input: SaveOnboardingChecklistInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.saveOnboardingCheckInChecklist(input);
+  },
+  completeOnboardingCheckIn(
+    input: CompleteOnboardingCheckInInput,
+  ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
+    return residentRepo.completeOnboardingCheckIn(input);
   },
 };
 
@@ -473,6 +591,20 @@ export const mealsService = {
   ): Promise<ApiResponse<OwnerMealAttendanceDto>> {
     return mealsRepo.recordMealAttendance(input);
   },
+  listOwnerResidentMealRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMealRequestListResultDto>> {
+    return mealsRepo.listOwnerResidentMealRequests(propertyId, params);
+  },
+  reviewResidentMealRequest(
+    input: ReviewOwnerMealRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMealRequestViewDto>> {
+    return mealsRepo.reviewResidentMealRequest(input);
+  },
 };
 
 export const reportsService = {
@@ -600,6 +732,11 @@ export const residentPortalService = {
     input: RequestResidentMoveOutNoticeInput,
   ): Promise<ApiResponse<ResidentMoveOutRequestDto>> {
     return residentPortalRepo.requestMoveOutNotice(input);
+  },
+  cancelPendingMoveOutRequest(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentMoveOutRequestDto>> {
+    return residentPortalRepo.cancelPendingMoveOutRequest(requestId);
   },
   getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>> {
     return residentPortalRepo.getPaymentsWorkspace();

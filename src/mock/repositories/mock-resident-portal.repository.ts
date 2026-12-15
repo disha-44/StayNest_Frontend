@@ -22,6 +22,7 @@ import {
   runtimeMealPlans,
   runtimeMealSchedules,
   runtimeMealSubscriptions,
+  runtimeOnboardingRecords,
   runtimePayments,
   runtimeProperties,
   runtimePropertyMealConfigs,
@@ -337,6 +338,55 @@ function toResidentSafeServiceRequest(
   };
 }
 
+function toResidentSafeMoveOutRequest(
+  req: ResidentMoveOutRequestDto,
+): ResidentMoveOutRequestDto {
+  return {
+    id: req.id,
+    requestReference: req.requestReference,
+    residentId: req.residentId,
+    residentReference: req.residentReference,
+    propertyId: req.propertyId,
+    expectedMoveOutDate: req.expectedMoveOutDate,
+    reason: req.reason,
+    status: req.status,
+    createdAtIso: req.createdAtIso,
+    reviewedAtIso: req.reviewedAtIso,
+    checkoutStatus: req.checkoutStatus ?? req.checkoutMetadata?.checkoutStatus,
+    actualCheckoutDate:
+      req.actualCheckoutDate ?? req.checkoutMetadata?.actualCheckoutDate,
+    checkoutCompletedAtIso:
+      req.checkoutCompletedAtIso ?? req.checkoutMetadata?.completedAtIso,
+    // Strictly strip Owner-only decision & internal inspection/financial metadata
+    // (reviewedBy, ownerDecisionNote, checkoutMetadata)
+    isDemoMock: true,
+  };
+}
+
+function toResidentSafeMealRequest(
+  req: ResidentMealRequestDto,
+): ResidentMealRequestDto {
+  return {
+    id: req.id,
+    requestReference: req.requestReference,
+    residentId: req.residentId,
+    residentReference: req.residentReference,
+    residentName: req.residentName,
+    propertyId: req.propertyId,
+    requestType: req.requestType,
+    mealPlanId: req.mealPlanId,
+    mealPlanName: req.mealPlanName,
+    preferredStartDate: req.preferredStartDate,
+    dietaryPreference: req.dietaryPreference,
+    reason: req.reason,
+    status: req.status,
+    createdAtIso: req.createdAtIso,
+    reviewedAtIso: req.reviewedAtIso,
+    // Strip Owner-only decision metadata (reviewedBy, ownerDecisionNote, resultingSubscriptionId)
+    isDemoMock: true,
+  };
+}
+
 function nextSequenceRef(refs: string[], prefix: string): string {
   const regex = new RegExp(`${prefix}-\\d{4}-(\\d+)`);
   const nums = refs
@@ -383,12 +433,15 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
         )
       : undefined;
 
-    const pendingMealReq = runtimeResidentMealRequests.find(
+    const rawPendingMeal = runtimeResidentMealRequests.find(
       (mr) =>
         mr.propertyId === property.id &&
         mr.residentId === resident.id &&
         mr.status === "PENDING_OWNER_REVIEW",
     );
+    const pendingMealReq = rawPendingMeal
+      ? toResidentSafeMealRequest(rawPendingMeal)
+      : undefined;
 
     const todayPublishedMeals = mealsServiceEnabled
       ? runtimeMealSchedules
@@ -400,12 +453,31 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
           .slice(0, 4)
       : [];
 
-    const pendingMoveOutRequest = runtimeResidentMoveOutRequests.find(
+    const rawPendingMoveOut = runtimeResidentMoveOutRequests.find(
       (req) =>
         req.propertyId === property.id &&
         req.residentId === resident.id &&
         req.status === "PENDING_OWNER_REVIEW",
     );
+    const pendingMoveOutRequest = rawPendingMoveOut
+      ? toResidentSafeMoveOutRequest(rawPendingMoveOut)
+      : undefined;
+
+    const onboardingRec = resident.sourceBookingId
+      ? runtimeOnboardingRecords.find(
+          (o) =>
+            o.bookingId === resident.sourceBookingId &&
+            o.propertyId === property.id,
+        )
+      : undefined;
+    const actualCheckInDate =
+      resident.residentStatus === "RESERVED"
+        ? undefined
+        : onboardingRec?.actualCheckInDate ?? resident.moveInDate;
+    const onboardingStatusLabel =
+      resident.residentStatus === "RESERVED"
+        ? "Pre-Arrival Onboarding Pending"
+        : "Check-In & Onboarding Completed";
 
     return buildSuccess({
       resident: {
@@ -437,8 +509,11 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
         assignedRoomNo: resident.assignedRoomNo,
         assignedBedLabel: resident.assignedBedLabel,
         moveInDate: resident.moveInDate,
+        actualCheckInDate,
         expectedMoveOutDate: resident.expectedMoveOutDate,
+        actualMoveOutDate: resident.actualMoveOutDate,
         noticeDate: resident.noticeDate,
+        onboardingStatusLabel,
         monthlyRent: resident.monthlyRent,
         securityDeposit: resident.securityDeposit,
       },
@@ -475,11 +550,27 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
 
     const moveOutRequests = runtimeResidentMoveOutRequests
       .filter((r) => r.propertyId === property.id && r.residentId === resident.id)
-      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map(toResidentSafeMoveOutRequest);
 
     const hasPendingMoveOut = moveOutRequests.some(
       (r) => r.status === "PENDING_OWNER_REVIEW",
     );
+    const onboardingRec = resident.sourceBookingId
+      ? runtimeOnboardingRecords.find(
+          (o) =>
+            o.bookingId === resident.sourceBookingId &&
+            o.propertyId === property.id,
+        )
+      : undefined;
+    const actualCheckInDate =
+      resident.residentStatus === "RESERVED"
+        ? undefined
+        : onboardingRec?.actualCheckInDate ?? resident.moveInDate;
+    const onboardingStatusLabel =
+      resident.residentStatus === "RESERVED"
+        ? "Pre-Arrival Onboarding Pending"
+        : "Check-In & Onboarding Completed";
 
     return buildSuccess({
       residentId: resident.id,
@@ -504,8 +595,11 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       assignedRoomNo: resident.assignedRoomNo,
       assignedBedLabel: resident.assignedBedLabel,
       moveInDate: resident.moveInDate,
+      actualCheckInDate,
       expectedMoveOutDate: resident.expectedMoveOutDate,
+      actualMoveOutDate: resident.actualMoveOutDate,
       noticeDate: resident.noticeDate,
+      onboardingStatusLabel,
       noticeReason: resident.noticeReason,
       monthlyRent: resident.monthlyRent,
       securityDeposit: resident.securityDeposit,
@@ -602,9 +696,41 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     persistRuntimeResidents();
 
     if (input.idempotencyKey) {
-      processedMoveOutMutations.set(input.idempotencyKey, cloneData(requestRecord));
+      processedMoveOutMutations.set(
+        input.idempotencyKey,
+        toResidentSafeMoveOutRequest(requestRecord),
+      );
     }
-    return buildSuccess(requestRecord);
+    return buildSuccess(toResidentSafeMoveOutRequest(requestRecord));
+  }
+
+  async cancelPendingMoveOutRequest(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentMoveOutRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const req = runtimeResidentMoveOutRequests.find(
+      (r) => r.id === requestId.trim(),
+    );
+    if (!req) return buildError(404, "Move-out notice request not found.");
+    if (req.residentId !== resident.id || req.propertyId !== property.id) {
+      return buildError(
+        403,
+        "Not authorized to withdraw another resident's move-out request.",
+      );
+    }
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return buildError(
+        409,
+        `Only pending move-out requests can be withdrawn (current status: ${req.status}).`,
+      );
+    }
+
+    req.status = "WITHDRAWN";
+    persistRuntimeResidentRequests();
+    return buildSuccess(toResidentSafeMoveOutRequest(req));
   }
 
   async getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>> {
@@ -632,6 +758,10 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
 
     return buildSuccess({
       residentReference: resident.residentReference,
+      residentStatus: resident.residentStatus,
+      canSubmitOperationalRequests:
+        resident.residentStatus === "ACTIVE" ||
+        resident.residentStatus === "NOTICE_PERIOD",
       propertyId: property.id,
       propertyName: property.name,
       assignedRoomNo: resident.assignedRoomNo,
@@ -682,6 +812,16 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     const title = input.title.trim();
     const description = input.description.trim();
     const fieldErrors: Record<string, string[]> = {};
+
+    if (
+      resident.residentStatus !== "ACTIVE" &&
+      resident.residentStatus !== "NOTICE_PERIOD"
+    ) {
+      return buildError(
+        409,
+        `Stay-related service requests are disabled while stay status is ${resident.residentStatus}.`,
+      );
+    }
 
     if (title.length < 5) {
       fieldErrors.title = ["Issue title must be at least 5 characters."];
@@ -787,6 +927,16 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       );
     }
 
+    if (
+      resident.residentStatus !== "ACTIVE" &&
+      resident.residentStatus !== "NOTICE_PERIOD"
+    ) {
+      return buildError(
+        409,
+        `Service request follow-ups are disabled while stay status is ${resident.residentStatus}.`,
+      );
+    }
+
     const sr = runtimeServiceRequests.find((item) => item.id === input.requestId.trim());
     if (!sr) return buildError(404, "Service request not found.");
 
@@ -871,11 +1021,16 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
 
     const mealRequests = runtimeResidentMealRequests
       .filter((r) => r.propertyId === property.id && r.residentId === resident.id)
-      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map(toResidentSafeMealRequest);
 
     return buildSuccess({
       propertyId: property.id,
       propertyName: property.name,
+      residentStatus: resident.residentStatus,
+      canSubmitOperationalRequests:
+        resident.residentStatus === "ACTIVE" ||
+        resident.residentStatus === "NOTICE_PERIOD",
       mealsServiceEnabled,
       mealPolicyNote:
         mealCfg?.mealPolicyNote ??
@@ -903,6 +1058,16 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       return buildError(
         500,
         "Unable to submit meal change request right now (simulated failure). Please retry.",
+      );
+    }
+
+    if (
+      resident.residentStatus !== "ACTIVE" &&
+      resident.residentStatus !== "NOTICE_PERIOD"
+    ) {
+      return buildError(
+        409,
+        `Meal subscription requests cannot be submitted after move-out or when stay is inactive (current status: ${resident.residentStatus}).`,
       );
     }
 
@@ -1015,9 +1180,12 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     persistRuntimeResidentRequests();
 
     if (input.idempotencyKey) {
-      processedMealReqMutations.set(input.idempotencyKey, cloneData(reqRecord));
+      processedMealReqMutations.set(
+        input.idempotencyKey,
+        toResidentSafeMealRequest(reqRecord),
+      );
     }
-    return buildSuccess(reqRecord);
+    return buildSuccess(toResidentSafeMealRequest(reqRecord));
   }
 
   async cancelPendingMealRequest(
@@ -1038,7 +1206,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
 
     req.status = "CANCELLED_BY_RESIDENT";
     persistRuntimeResidentRequests();
-    return buildSuccess(req);
+    return buildSuccess(toResidentSafeMealRequest(req));
   }
 
   async getNoticesWorkspace(): Promise<ApiResponse<ResidentNoticesWorkspaceDto>> {
@@ -1046,6 +1214,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     if (!auth.ok) return buildError(auth.status, auth.message);
     const { property } = auth;
     const pub = resolvePropertyPublicSnapshot(property);
+
     const mealCfg = runtimePropertyMealConfigs.find((c) => c.propertyId === property.id);
 
     const facilities = MOCK_PUBLIC_AMENITIES.filter(

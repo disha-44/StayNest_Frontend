@@ -155,11 +155,22 @@ export function ResidentServiceRequestsView() {
           </p>
         </div>
 
-        <Button variant="primary" onClick={() => setCreateOpen(true)}>
-          <Plus className="h-4 w-4" />
-          New Service Request
-        </Button>
+        {workspace.canSubmitOperationalRequests && (
+          <Button variant="primary" onClick={() => setCreateOpen(true)}>
+            <Plus className="h-4 w-4" />
+            New Service Request
+          </Button>
+        )}
       </div>
+
+      {!workspace.canSubmitOperationalRequests && (
+        <div className="flex items-start gap-2.5 rounded-[14px] border border-border bg-muted/45 p-3.5 text-xs text-muted-foreground">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <span>
+            Your stay status is currently <strong className="text-foreground">{workspace.residentStatus}</strong>. Historical service requests remain visible read-only, and new operational requests are disabled.
+          </span>
+        </div>
+      )}
 
       {/* Filter Pills */}
       <div className="flex flex-wrap items-center gap-2">

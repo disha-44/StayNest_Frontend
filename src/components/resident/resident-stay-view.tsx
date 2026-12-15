@@ -88,6 +88,24 @@ export function ResidentStayView() {
     };
   }, []);
 
+  const handleWithdrawMoveOut = async (reqId: string) => {
+    const res = await residentPortalService.cancelPendingMoveOutRequest(reqId);
+    if (!res.success) {
+      notify({
+        variant: "error",
+        title: "Could not withdraw notice request",
+        description: res.error.message,
+      });
+      return;
+    }
+    notify({
+      variant: "default",
+      title: "Move-out request withdrawn",
+      description: `${res.data.requestReference} has been withdrawn.`,
+    });
+    await Promise.all([loadStay(), refreshResidentContext()]);
+  };
+
   if (isLoading && !stay) {
     return (
       <div className="space-y-4">
@@ -176,12 +194,22 @@ export function ResidentStayView() {
               </span>
             </div>
             <div className="flex items-center justify-between border-b border-border py-2">
-              <span className="text-muted-foreground">Move-in date</span>
+              <span className="text-muted-foreground">
+                {stay.actualCheckInDate ? "Actual check-in date" : "Move-in date"}
+              </span>
               <span className="font-semibold text-foreground">
-                {formatDateLabel(stay.moveInDate)}
+                {formatDateLabel(stay.actualCheckInDate ?? stay.moveInDate)}
               </span>
             </div>
-            <div className="flex items-center justify-between py-2">
+            {stay.onboardingStatusLabel && (
+              <div className="flex items-center justify-between border-b border-border py-2">
+                <span className="text-muted-foreground">Onboarding status</span>
+                <span className="font-semibold text-foreground">
+                  {stay.onboardingStatusLabel}
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between border-b border-border py-2">
               <span className="text-muted-foreground">Expected move-out</span>
               <span className="font-semibold text-foreground">
                 {stay.expectedMoveOutDate
@@ -189,6 +217,14 @@ export function ResidentStayView() {
                   : "Open-ended / Monthly renewal"}
               </span>
             </div>
+            {stay.actualMoveOutDate && (
+              <div className="flex items-center justify-between py-2">
+                <span className="text-muted-foreground">Actual checkout date</span>
+                <span className="font-semibold text-foreground">
+                  {formatDateLabel(stay.actualMoveOutDate)}
+                </span>
+              </div>
+            )}
           </CardContent>
         </Card>
 
@@ -241,6 +277,17 @@ export function ResidentStayView() {
               </div>
             </div>
 
+            {stay.residentStatus === "MOVED_OUT" && (
+              <div className="rounded-[12px] border border-emerald-300 bg-emerald-50/75 px-3 py-2 text-xs text-emerald-900">
+                Stay completed
+                {stay.actualMoveOutDate
+                  ? ` on ${formatDateLabel(stay.actualMoveOutDate)}`
+                  : ""}
+                . Historical stay and payment records remain available read-only; new
+                operational requests are closed.
+              </div>
+            )}
+
             <div className="rounded-[12px] border border-border bg-card p-3 space-y-1">
               <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
                 Property Contact &amp; Address
@@ -274,8 +321,29 @@ export function ResidentStayView() {
                     {formatDateLabel(req.expectedMoveOutDate)}
                   </p>
                   <p className="mt-0.5 text-xs text-muted-foreground">{req.reason}</p>
+                  {req.reviewedAtIso && (
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      Decision updated: {formatDateLabel(req.reviewedAtIso.slice(0, 10))}
+                      {req.actualCheckoutDate
+                        ? ` · Actual checkout: ${formatDateLabel(req.actualCheckoutDate)}`
+                        : ""}
+                    </p>
+                  )}
                 </div>
-                <Badge variant="warning">Pending Owner Review</Badge>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge status={req.status} />
+                  {req.checkoutStatus && <StatusBadge status={req.checkoutStatus} />}
+                  {req.status === "PENDING_OWNER_REVIEW" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleWithdrawMoveOut(req.id)}
+                    >
+                      Withdraw
+                    </Button>
+                  )}
+                </div>
               </div>
             ))}
           </CardContent>

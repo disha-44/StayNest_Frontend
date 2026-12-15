@@ -11,16 +11,18 @@ import {
   getTodayIsoDate,
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
+import { MOCK_PROPERTIES, MOCK_SESSIONS } from "@/mock/data/seed";
 import {
   hydrateRuntimeStore,
   persistRuntimeMeals,
+  persistRuntimeResidentRequests,
   runtimeMasters,
   runtimeMealAttendance,
   runtimeMealPlans,
   runtimeMealSchedules,
   runtimeMealSubscriptions,
   runtimePropertyMealConfigs,
+  runtimeResidentMealRequests,
   runtimeResidents,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IMealsRepository } from "@/mock/repositories/interfaces";
@@ -33,12 +35,17 @@ import type {
   MealSubscriptionStatus,
   OwnerMealAttendanceDto,
   OwnerMealPlanDto,
+  OwnerMealRequestListResultDto,
   OwnerMealScheduleEntryDto,
   OwnerMealsQueryParams,
   OwnerMealSubscriptionDto,
   OwnerMealsWorkspaceResultDto,
   OwnerPropertyMealConfigDto,
+  OwnerRequestReviewFilterStatus,
+  OwnerResidentMealRequestViewDto,
   RecordMealAttendanceInput,
+  ResidentMealRequestDto,
+  ReviewOwnerMealRequestInput,
   SaveMealScheduleEntryInput,
   SaveOwnerMealPlanInput,
   TransitionMealSubscriptionInput,
@@ -49,6 +56,10 @@ const processedScheduleMutations = new Map<string, OwnerMealScheduleEntryDto>();
 const processedPlanMutations = new Map<string, OwnerMealPlanDto>();
 const processedSubMutations = new Map<string, OwnerMealSubscriptionDto>();
 const processedAttendanceMutations = new Map<string, OwnerMealAttendanceDto>();
+const processedMealReviewMutations = new Map<
+  string,
+  OwnerResidentMealRequestViewDto
+>();
 
 const OWNER_ACTOR = "Vikram Chatterjee (Owner)";
 
@@ -1189,5 +1200,392 @@ export class MockMealsRepository implements IMealsRepository {
     }
 
     return buildSuccess(created, { propertyId: property.id });
+  }
+
+  async listOwnerResidentMealRequests(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRequestReviewFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerMealRequestListResultDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to access this property.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    const toViewDto = (
+      req: ResidentMealRequestDto,
+    ): OwnerResidentMealRequestViewDto => {
+      const residentSubs = runtimeMealSubscriptions
+        .filter((s) => s.propertyId === propertyId && s.residentId === req.residentId)
+        .sort((a, b) => b.startDate.localeCompare(a.startDate));
+      const ongoing =
+        residentSubs.find((s) => s.status === "ACTIVE" || s.status === "PAUSED") ??
+        residentSubs[0];
+      return {
+        id: req.id,
+        requestReference: req.requestReference,
+        residentId: req.residentId,
+        residentReference: req.residentReference,
+        residentName: req.residentName,
+        propertyId: req.propertyId,
+        propertyName: property.name,
+        requestType: req.requestType,
+        mealPlanId: req.mealPlanId,
+        mealPlanName: req.mealPlanName,
+        preferredStartDate: req.preferredStartDate,
+        dietaryPreference: req.dietaryPreference,
+        reason: req.reason,
+        currentSubscriptionStatus: ongoing ? ongoing.status : "NONE",
+        currentSubscriptionPlanName: ongoing?.mealPlanName,
+        status: req.status,
+        createdAtIso: req.createdAtIso,
+        reviewedAtIso: req.reviewedAtIso,
+        reviewedBy: req.reviewedBy,
+        ownerDecisionNote: req.ownerDecisionNote,
+        resultingSubscriptionId: req.resultingSubscriptionId,
+        isDemoMock: true,
+      };
+    };
+
+    const scopedAll = runtimeResidentMealRequests
+      .filter((r) => r.propertyId === propertyId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map(toViewDto);
+
+    const pendingCount = scopedAll.filter(
+      (r) => r.status === "PENDING_OWNER_REVIEW",
+    ).length;
+    const approvedCount = scopedAll.filter((r) => r.status === "APPROVED").length;
+    const rejectedCount = scopedAll.filter((r) => r.status === "REJECTED").length;
+    const withdrawnCount = scopedAll.filter(
+      (r) => r.status === "WITHDRAWN" || r.status === "CANCELLED_BY_RESIDENT",
+    ).length;
+
+    let filtered = scopedAll;
+    if (params?.status && params.status !== "ALL") {
+      filtered = filtered.filter((r) => {
+        if (params.status === "WITHDRAWN") {
+          return r.status === "WITHDRAWN" || r.status === "CANCELLED_BY_RESIDENT";
+        }
+        return r.status === params.status;
+      });
+    }
+    const q = params?.search?.trim().toLowerCase() ?? "";
+    if (q) {
+      filtered = filtered.filter(
+        (r) =>
+          r.requestReference.toLowerCase().includes(q) ||
+          r.residentName.toLowerCase().includes(q) ||
+          r.residentReference.toLowerCase().includes(q) ||
+          (r.mealPlanName?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    return buildSuccess(
+      {
+        items: filtered,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+        withdrawnCount,
+      },
+      { propertyId },
+    );
+  }
+
+  async reviewResidentMealRequest(
+    input: ReviewOwnerMealRequestInput,
+  ): Promise<ApiResponse<OwnerResidentMealRequestViewDto>> {
+    hydrateRuntimeStore();
+
+    if (
+      input.idempotencyKey &&
+      processedMealReviewMutations.has(input.idempotencyKey)
+    ) {
+      return buildSuccess(
+        processedMealReviewMutations.get(input.idempotencyKey)!,
+        { propertyId: input.propertyId, idempotentReplay: true },
+      );
+    }
+
+    if (input.simulateFailure) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Simulated server error while reviewing resident meal request. Request and subscriptions are preserved — please retry.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized to review meal requests for this property.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    const req = runtimeResidentMealRequests.find(
+      (r) => r.id === input.requestId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Resident meal request was not found.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: this meal request belongs to another property.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Only pending meal requests can be reviewed (current status: ${req.status}).`,
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    if (input.decision !== "APPROVED" && input.decision !== "REJECTED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Decision must be APPROVED or REJECTED.",
+        }),
+        requestId: generateRequestId("MLS"),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanNote = input.decisionNote?.trim() || undefined;
+    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    let resultingSub: OwnerMealSubscriptionDto | undefined;
+
+    if (input.decision === "APPROVED") {
+      const cfg = resolvePropertyMealConfig(property.id);
+      if (!cfg.mealsServiceEnabled) {
+        return {
+          success: false,
+          error: createApiErrorDetail(409, {
+            message: `Cannot approve request because in-house meal service is disabled for ${property.name}.`,
+          }),
+          requestId: generateRequestId("MLS"),
+        };
+      }
+
+      if (req.requestType === "ENROLL") {
+        if (!req.mealPlanId) {
+          return {
+            success: false,
+            error: createApiErrorDetail(422, {
+              message: "Enrollment request has no meal plan ID attached.",
+            }),
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        const enrolled = await this.createOwnerMealSubscription({
+          propertyId: input.propertyId,
+          residentId: req.residentId,
+          mealPlanId: req.mealPlanId,
+          startDate: req.preferredStartDate || getTodayIsoDate(),
+          notes:
+            [req.dietaryPreference, req.reason].filter(Boolean).join(" · ") ||
+            cleanNote,
+        });
+        if (!enrolled.success) {
+          return {
+            success: false,
+            error: enrolled.error,
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        resultingSub = enrolled.data;
+      } else if (req.requestType === "PAUSE") {
+        const activeSub = runtimeMealSubscriptions.find(
+          (s) =>
+            s.propertyId === input.propertyId &&
+            s.residentId === req.residentId &&
+            s.status === "ACTIVE",
+        );
+        if (!activeSub) {
+          return {
+            success: false,
+            error: createApiErrorDetail(422, {
+              message:
+                "No Active meal subscription found for this resident to pause.",
+            }),
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        const paused = await this.transitionMealSubscription({
+          propertyId: input.propertyId,
+          subscriptionId: activeSub.id,
+          targetStatus: "PAUSED",
+          note: cleanNote || req.reason,
+        });
+        if (!paused.success) {
+          return {
+            success: false,
+            error: paused.error,
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        resultingSub = paused.data;
+      } else if (req.requestType === "RESUME") {
+        const pausedSub = runtimeMealSubscriptions.find(
+          (s) =>
+            s.propertyId === input.propertyId &&
+            s.residentId === req.residentId &&
+            s.status === "PAUSED",
+        );
+        if (!pausedSub) {
+          return {
+            success: false,
+            error: createApiErrorDetail(422, {
+              message:
+                "No Paused meal subscription found for this resident to resume.",
+            }),
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        const resumed = await this.transitionMealSubscription({
+          propertyId: input.propertyId,
+          subscriptionId: pausedSub.id,
+          targetStatus: "ACTIVE",
+          note: cleanNote || req.reason,
+        });
+        if (!resumed.success) {
+          return {
+            success: false,
+            error: resumed.error,
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        resultingSub = resumed.data;
+      } else if (req.requestType === "CANCEL") {
+        const cancelTarget = runtimeMealSubscriptions.find(
+          (s) =>
+            s.propertyId === input.propertyId &&
+            s.residentId === req.residentId &&
+            (s.status === "ACTIVE" || s.status === "PAUSED"),
+        );
+        if (!cancelTarget) {
+          return {
+            success: false,
+            error: createApiErrorDetail(422, {
+              message:
+                "No Active or Paused meal subscription found for this resident to cancel.",
+            }),
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        const cancelled = await this.transitionMealSubscription({
+          propertyId: input.propertyId,
+          subscriptionId: cancelTarget.id,
+          targetStatus: "CANCELLED",
+          note: cleanNote || req.reason,
+        });
+        if (!cancelled.success) {
+          return {
+            success: false,
+            error: cancelled.error,
+            requestId: generateRequestId("MLS"),
+          };
+        }
+        resultingSub = cancelled.data;
+      }
+    }
+
+    req.status = input.decision;
+    req.reviewedAtIso = nowIso;
+    req.reviewedBy = reviewerLabel;
+    req.ownerDecisionNote = cleanNote;
+    if (resultingSub) {
+      req.resultingSubscriptionId = resultingSub.id;
+    }
+
+    persistRuntimeResidentRequests();
+
+    const residentSubs = runtimeMealSubscriptions
+      .filter(
+        (s) => s.propertyId === input.propertyId && s.residentId === req.residentId,
+      )
+      .sort((a, b) => b.startDate.localeCompare(a.startDate));
+    const currentSub =
+      residentSubs.find((s) => s.status === "ACTIVE" || s.status === "PAUSED") ??
+      residentSubs[0];
+
+    const viewDto: OwnerResidentMealRequestViewDto = {
+      id: req.id,
+      requestReference: req.requestReference,
+      residentId: req.residentId,
+      residentReference: req.residentReference,
+      residentName: req.residentName,
+      propertyId: req.propertyId,
+      propertyName: property.name,
+      requestType: req.requestType,
+      mealPlanId: req.mealPlanId,
+      mealPlanName: req.mealPlanName,
+      preferredStartDate: req.preferredStartDate,
+      dietaryPreference: req.dietaryPreference,
+      reason: req.reason,
+      currentSubscriptionStatus: currentSub ? currentSub.status : "NONE",
+      currentSubscriptionPlanName: currentSub?.mealPlanName,
+      status: req.status,
+      createdAtIso: req.createdAtIso,
+      reviewedAtIso: req.reviewedAtIso,
+      reviewedBy: req.reviewedBy,
+      ownerDecisionNote: req.ownerDecisionNote,
+      resultingSubscriptionId: req.resultingSubscriptionId,
+      isDemoMock: true,
+    };
+
+    if (input.idempotencyKey) {
+      processedMealReviewMutations.set(input.idempotencyKey, cloneData(viewDto));
+    }
+
+    return buildSuccess(viewDto, { propertyId: input.propertyId });
   }
 }

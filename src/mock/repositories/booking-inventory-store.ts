@@ -49,6 +49,7 @@ import type {
   OwnerMealScheduleEntryDto,
   OwnerMealSubscriptionDto,
   OwnerNotificationPreferencesDto,
+  OwnerOnboardingRecordDto,
   OwnerOperationalSettingsDto,
   OwnerPaymentRecordDto,
   OwnerPropertyMealConfigDto,
@@ -62,6 +63,7 @@ import type {
   PropertySummaryDto,
   ResidentMealRequestDto,
   ResidentMoveOutRequestDto,
+  ResidentRenewalRequestDto,
   RoomCatalogItemDto,
 } from "@/types/entities";
 
@@ -94,6 +96,8 @@ const STORAGE_KEYS = {
   activeResidentId: "staynest_demo_active_resident_v1",
   residentMoveOutRequests: "staynest_demo_resident_moveout_reqs_v1",
   residentMealRequests: "staynest_demo_resident_meal_reqs_v1",
+  onboardingRecords: "staynest_demo_runtime_onboarding_v1",
+  residentRenewalRequests: "staynest_demo_resident_renewal_reqs_v1",
 } as const;
 
 /**
@@ -162,6 +166,8 @@ export const runtimeResidentSessionState: { activeResidentId: string | null } = 
 };
 export const runtimeResidentMoveOutRequests: ResidentMoveOutRequestDto[] = [];
 export const runtimeResidentMealRequests: ResidentMealRequestDto[] = [];
+export const runtimeOnboardingRecords: OwnerOnboardingRecordDto[] = [];
+export const runtimeResidentRenewalRequests: ResidentRenewalRequestDto[] = [];
 
 let hasHydratedSession = false;
 
@@ -406,6 +412,26 @@ export function hydrateRuntimeStore(): void {
         replaceArrayContents(runtimeResidentMealRequests, parsed);
       }
     }
+
+    const rawOnboarding = window.sessionStorage.getItem(
+      STORAGE_KEYS.onboardingRecords,
+    );
+    if (rawOnboarding) {
+      const parsed = JSON.parse(rawOnboarding) as OwnerOnboardingRecordDto[];
+      if (Array.isArray(parsed)) {
+        replaceArrayContents(runtimeOnboardingRecords, parsed);
+      }
+    }
+
+    const rawRenewals = window.sessionStorage.getItem(
+      STORAGE_KEYS.residentRenewalRequests,
+    );
+    if (rawRenewals) {
+      const parsed = JSON.parse(rawRenewals) as ResidentRenewalRequestDto[];
+      if (Array.isArray(parsed)) {
+        replaceArrayContents(runtimeResidentRenewalRequests, parsed);
+      }
+    }
   } catch {
     // Ignore storage quota or serialization issues in restricted environments
   }
@@ -615,6 +641,30 @@ export function persistRuntimeResidentRequests(): void {
     window.sessionStorage.setItem(
       STORAGE_KEYS.residentMealRequests,
       JSON.stringify(runtimeResidentMealRequests),
+    );
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+export function persistRuntimeOnboardingRecords(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      STORAGE_KEYS.onboardingRecords,
+      JSON.stringify(runtimeOnboardingRecords),
+    );
+  } catch {
+    // Ignore storage issues
+  }
+}
+
+export function persistRuntimeRenewalRequests(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      STORAGE_KEYS.residentRenewalRequests,
+      JSON.stringify(runtimeResidentRenewalRequests),
     );
   } catch {
     // Ignore storage issues

@@ -15,6 +15,10 @@ export {
   type MealScheduleFormValues,
   type MealSubscriptionFormValues,
 } from "@/lib/validations/meals";
+export {
+  ownerRequestDecisionSchema,
+  type OwnerRequestDecisionFormValues,
+} from "@/lib/validations/resident-portal";
 export { mealsService } from "@/mock/services/portal-services";
 export type {
   CreateOwnerMealSubscriptionInput,
@@ -31,12 +35,17 @@ export type {
   OwnerMealPlanBillingInterval,
   OwnerMealPlanDto,
   OwnerMealPlanStatus,
+  OwnerMealRequestListResultDto,
   OwnerMealScheduleEntryDto,
   OwnerMealsQueryParams,
   OwnerMealSubscriptionDto,
   OwnerMealsWorkspaceResultDto,
   OwnerPropertyMealConfigDto,
+  OwnerRequestDecision,
+  OwnerRequestReviewFilterStatus,
+  OwnerResidentMealRequestViewDto,
   RecordMealAttendanceInput,
+  ReviewOwnerMealRequestInput,
   SaveMealScheduleEntryInput,
   SaveOwnerMealPlanInput,
   TransitionMealSubscriptionInput,
