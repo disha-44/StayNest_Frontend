@@ -1,0 +1,88 @@
+import type { PublicAmenityDto } from "@/types/entities";
+
+/**
+ * Configurable public amenity catalog (demo mock dataset).
+ * UI components consume this via publicContentService instead of hardcoding amenities.
+ */
+export const MOCK_PUBLIC_AMENITIES: PublicAmenityDto[] = [
+  {
+    id: "pub_am_wifi",
+    code: "WIFI",
+    label: "High-speed Wi-Fi",
+    description: "Reliable fiber connectivity provisioned per resident stay for work and study.",
+    iconKey: "wifi",
+    category: "Connectivity",
+    sortOrder: 1,
+    isActive: true,
+  },
+  {
+    id: "pub_am_laundry",
+    code: "LAUNDRY",
+    label: "Laundry Service",
+    description: "Scheduled washing and pressing support available by plan or request.",
+    iconKey: "shirt",
+    category: "Daily Living",
+    sortOrder: 2,
+    isActive: true,
+  },
+  {
+    id: "pub_am_cleaning",
+    code: "CLEANING",
+    label: "Housekeeping",
+    description: "Checklist-tracked room and common-area cleaning on a regular schedule.",
+    iconKey: "sparkles",
+    category: "Care & Hygiene",
+    sortOrder: 3,
+    isActive: true,
+  },
+  {
+    id: "pub_am_meals",
+    code: "MEALS",
+    label: "Fresh Daily Meals",
+    description: "Published breakfast, lunch, snacks, and dinner menus with opt-out flexibility.",
+    iconKey: "utensils",
+    category: "Dining",
+    sortOrder: 4,
+    isActive: true,
+  },
+  {
+    id: "pub_am_parking",
+    code: "PARKING",
+    label: "Two-Wheeler Parking",
+    description: "Designated property parking bays managed through resident allocations.",
+    iconKey: "car",
+    category: "Facilities",
+    sortOrder: 5,
+    isActive: true,
+  },
+  {
+    id: "pub_am_lounge",
+    code: "LOUNGE",
+    label: "Common Lounge & Study",
+    description: "Bright shared seating, dining tables, and quiet corners for residents.",
+    iconKey: "sofa",
+    category: "Community",
+    sortOrder: 6,
+    isActive: true,
+  },
+  {
+    id: "pub_am_power",
+    code: "POWER_BACKUP",
+    label: "Power Backup",
+    description: "Essential backup power for lighting, study desks, and connectivity.",
+    iconKey: "zap",
+    category: "Utilities",
+    sortOrder: 7,
+    isActive: true,
+  },
+  {
+    id: "pub_am_gate",
+    code: "GATE_DESK",
+    label: "Managed Entry & Parcels",
+    description: "Structured visitor log and parcel handover desk at participating properties.",
+    iconKey: "shield",
+    category: "Operations",
+    sortOrder: 8,
+    isActive: true,
+  },
+];

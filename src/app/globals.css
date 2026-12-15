@@ -1,26 +1,204 @@
 @import "tailwindcss";
 
+/* StayNest V2 — light-only theme tokens from staynest-v2-theme.css */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  color-scheme: light;
+  --background: #F7F6F2;
+  --foreground: #191B32;
+  --card: #FFFFFF;
+  --card-foreground: #191B32;
+  --popover: #FFFFFF;
+  --popover-foreground: #191B32;
+  --primary: #4138C2;
+  --primary-foreground: #FFFFFF;
+  --primary-hover: #282277;
+  --secondary: #EEECFF;
+  --secondary-foreground: #282277;
+  --muted: #F0EFF5;
+  --muted-foreground: #5B6074;
+  --accent: #EEECFF;
+  --accent-foreground: #282277;
+  --brand-dark: #24204C;
+  --brand-lime: #D6F36B;
+  --brand-lime-foreground: #191B32;
+  --border: #E4E3EA;
+  --input: #85899A;
+  --ring: #4138C2;
+  --destructive: #B42318;
+  --destructive-foreground: #FFFFFF;
+  --success: #166534;
+  --success-surface: #DCFCE7;
+  --warning: #92400E;
+  --warning-surface: #FEF3C7;
+  --danger: #B42318;
+  --danger-surface: #FEE2E2;
+  --info: #1D4ED8;
+  --info-surface: #DBEAFE;
+
+  --radius: 1rem;
+  --radius-input: 0.75rem;
+  --radius-card: 1.25rem;
+  --radius-hero: 1.75rem;
+
+  --touch-target: 44px;
+  --control-height: 48px;
+  --page-gutter: 16px;
+  --mobile-nav-height: 72px;
+  --sidebar-width: 256px;
+  --duration-control: 180ms;
+  --duration-panel: 240ms;
+
+  --shadow-card: 0 4px 16px rgb(25 27 50 / 0.04);
+  --shadow-raised: 0 12px 32px rgb(25 27 50 / 0.08);
+  --shadow-overlay: 0 16px 48px rgb(25 27 50 / 0.13);
+}
+
+@media (max-width: 359px) {
+  :root {
+    --page-gutter: 12px;
+  }
+}
+@media (min-width: 640px) {
+  :root {
+    --page-gutter: 20px;
+  }
+}
+@media (min-width: 768px) {
+  :root {
+    --page-gutter: 24px;
+  }
+}
+@media (min-width: 1280px) {
+  :root {
+    --page-gutter: 32px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-control: 0ms;
+    --duration-panel: 0ms;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0ms !important;
+    animation-duration: 0ms !important;
+  }
 }
 
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-hover: var(--primary-hover);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-brand-dark: var(--brand-dark);
+  --color-brand-lime: var(--brand-lime);
+  --color-brand-lime-foreground: var(--brand-lime-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-surface: var(--success-surface);
+  --color-warning: var(--warning);
+  --color-warning-surface: var(--warning-surface);
+  --color-danger: var(--danger);
+  --color-danger-surface: var(--danger-surface);
+  --color-info: var(--info);
+  --color-info-surface: var(--info-surface);
+
+  --font-sans: var(--font-inter), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-heading: var(--font-jakarta), var(--font-inter), system-ui, sans-serif;
+
+  --radius-sm: 0.5rem;
+  --radius-md: var(--radius-input);
+  --radius-lg: var(--radius);
+  --radius-xl: var(--radius-card);
+  --radius-2xl: var(--radius-hero);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  box-sizing: border-box;
+  border-color: var(--border);
 }
 
+html,
 body {
-  background: var(--background);
+  background-color: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4 {
+  font-family: var(--font-heading);
+  letter-spacing: -0.025em;
+}
+
+.staynest-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  min-height: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px));
+}
+
+.staynest-mobile-content {
+  padding-bottom: calc(var(--mobile-nav-height) + env(safe-area-inset-bottom, 0px) + 20px);
+}
+
+.staynest-focus:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.staynest-money {
+  font-variant-numeric: tabular-nums;
+}
+
+.staynest-hero {
+  background: radial-gradient(ellipse at 100% 0%, #5B4FE1, transparent 65%), var(--brand-dark);
+  color: #FFFFFF;
+  border-radius: var(--radius-hero);
+}
+
+.staynest-hero-action {
+  background: var(--brand-lime);
+  color: var(--brand-lime-foreground);
+}
+
+.staynest-shadow-card {
+  box-shadow: var(--shadow-card);
+}
+
+.staynest-shadow-raised {
+  box-shadow: var(--shadow-raised);
+}
+
+.staynest-shadow-overlay {
+  box-shadow: var(--shadow-overlay);
+}
+
+@media print {
+  button,
+  a,
+  [role="button"] {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
 }

@@ -1,0 +1,51 @@
+# StayNest — Frontend Data Flow (Phase 01)
+
+## 1. Layered Dependency Rule
+
+UI components never import raw mock arrays (`src/mock/data/seed.ts`) or call `localStorage` directly. All data access flows through four strict layers:
+
+```text
+UI Component (Page / Client View)
+   │
+   ▼ calls typed methods
+Application Service (src/mock/services/portal-services.ts & src/modules/*)
+   │
+   ▼ depends on interface only
+Repository Interface (src/mock/repositories/interfaces.ts)
+   │
+   ▼ implemented by (Phase 01)           ▼ swapped in later phases
+Mock Repository                          Real API Repository (HttpApiClient)
+(src/mock/repositories/mock-repositories.ts)   (src/lib/api/client.ts)
+```
+
+---
+
+## 2. Standard Response & View State Flow
+
+1. **Request Initiation:** A page or component invokes an application service method (e.g., `portalOverviewService.getOwnerDashboard(propertyId)` or `roomCatalogService.listPublicRooms(filters)`).
+2. **Envelope Return:** Every repository returns `Promise<ApiResponse<TData>>` matching the standard contract:
+   - Success: `{ success: true, data, meta, requestId }`
+   - Error: `{ success: false, error: { code, status, message, fieldErrors?, retryAfterSeconds? }, requestId }`
+3. **State Handling in UI:**
+   - **Loading:** Renders `CardSkeleton`, `DataTable` skeleton rows, or `LoadingIndicator` with `aria-busy="true"`.
+   - **Empty:** Renders `EmptyState` with contextual explanation and recovery CTA (e.g., "Reset filters").
+   - **Error:** Renders `ErrorState` showing human-readable messaging, `requestId` reference, and a Retry button without exposing raw stack traces.
+   - **Success:** Renders typed DTOs into UI components using centralized formatters (`formatMoney`, `formatDateLabel`, `getStatusPresentation`).
+
+---
+
+## 3. Property Context & Dynamic Master Data Flow
+
+- **Dynamic Masters:** Master options (`ROOM_CATEGORY`, `COOLING_TYPE`, `BED_TYPE`, `AMENITY`, `MEAL_SLOT`, `STAFF_ROLE`, `INVENTORY_CATEGORY`, `SERVICE_CATEGORY`, `PAYMENT_MODE`, `PAYMENT_CATEGORY`, `EXPENSE_CATEGORY`) are managed via `settingsService` (`/admin/settings`) on the shared `runtimeMasters` store and consumed dynamically across `masterService.listMasters(...)` and module repositories (`staffService`, `inventoryService`, `financeService`, `serviceRequestService`, `mealsService`, `reportsService`).
+- **Property Scoping:** In the Owner ERP (`/admin`, `/admin/rooms`, `/admin/bookings`, `/admin/residents`, `/admin/staff`, `/admin/inventory`, `/admin/finance`, `/admin/services`, `/admin/meals`, `/admin/reports`, `/admin/settings`, `/admin/website`), `OwnerProvider` manages `selectedPropertyId`. Switching the property in `PortalShell` refreshes scoped repository queries and KPIs while persisting active session changes via `window.sessionStorage` (a fresh session restores deterministic seed data).
+- **CMS Publish-to-Public Synchronization:** `MockCmsRepository` persists Draft and Published snapshots in `runtimeCmsHomepage` / `runtimeCmsProperties` (`window.sessionStorage`). `MockPublicContentRepository` and `MockPublicPropertyRepository` project only `PUBLISHED` snapshots to `/`, `/properties`, `/properties/[slug]`, and `/properties/[slug]/rooms/[roomCategorySlug]` so unpublished drafts never leak publicly.
+- **Resident Portal Session & Self-Service Flow:** `ResidentPortalProvider` resolves the authenticated demo resident session (`authService.getDemoSession("resident")`) and scoped dashboard summary for all seven `/portal/*` routes. Reads aggregate strictly from `runtimeResidents`, `runtimeBookings`, `runtimePayments`, `runtimeServiceRequests`, `runtimeMealSchedules` (`PUBLISHED` only), `runtimeMealSubscriptions`, `runtimeMealAttendance`, and published CMS property guidelines; writes update `runtimeServiceRequests` (resident-originated tickets), `runtimeResidentMoveOutRequests`, `runtimeResidentMealRequests`, and permitted self-service contact fields persisted in `window.sessionStorage` (resetting cleanly on a new browser session).
+
+---
+
+## 4. Form & Validation Flow
+
+1. Forms use **React Hook Form** paired with **Zod** via `@hookform/resolvers/zod`.
+2. Reusable schemas live in `src/lib/validations/common.ts` and module index files.
+3. Field errors map directly to `FormField`, which binds `<label htmlFor>` and displays `role="alert"` inline error text while applying `aria-invalid` to the input control.
+4. Non-blocking action feedback is delivered via `useToast()` from `ToastProvider`.

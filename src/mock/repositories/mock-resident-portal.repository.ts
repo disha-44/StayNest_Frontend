@@ -1,0 +1,1174 @@
+import { generateRequestId } from "@/lib/api/client";
+import { createApiErrorDetail } from "@/lib/api/errors";
+import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
+import { getTodayIsoDate, isValidCalendarIsoDate } from "@/lib/validations/public-search";
+import {
+  isServiceRequestUnresolved,
+  SERVICE_REQUEST_PRIORITIES,
+} from "@/lib/validations/service-request";
+import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
+import { MOCK_FEATURED_PROPERTIES } from "@/mock/data/public/featured-properties";
+import { MOCK_PROPERTY_DETAIL_EXTENSIONS } from "@/mock/data/public/property-details";
+import { MOCK_PROPERTY_SETTINGS } from "@/mock/data/settings-seed";
+import {
+  hydrateRuntimeStore,
+  persistRuntimeResidentRequests,
+  persistRuntimeResidents,
+  persistRuntimeServiceRequests,
+  runtimeBookings,
+  runtimeCmsProperties,
+  runtimeMasters,
+  runtimeMealAttendance,
+  runtimeMealPlans,
+  runtimeMealSchedules,
+  runtimeMealSubscriptions,
+  runtimePayments,
+  runtimeProperties,
+  runtimePropertyMealConfigs,
+  runtimePropertySettings,
+  runtimeResidentMealRequests,
+  runtimeResidentMoveOutRequests,
+  runtimeResidentSessionState,
+  runtimeResidents,
+  runtimeRooms,
+  runtimeServiceRequests,
+} from "@/mock/repositories/booking-inventory-store";
+import type { IResidentPortalRepository } from "@/mock/repositories/interfaces";
+import type { ApiResponse } from "@/types/api";
+import type {
+  AddResidentServiceFollowUpInput,
+  BookingPaymentStatus,
+  CreateResidentServiceRequestInput,
+  OwnerBookingDto,
+  OwnerResidentDto,
+  OwnerServiceRequestDto,
+  PropertySummaryDto,
+  RequestResidentMoveOutNoticeInput,
+  ResidentDashboardDto,
+  ResidentMealRequestDto,
+  ResidentMealsWorkspaceDto,
+  ResidentMoveOutRequestDto,
+  ResidentNoticesWorkspaceDto,
+  ResidentPaymentRecordDto,
+  ResidentPaymentsWorkspaceDto,
+  ResidentProfileDto,
+  ResidentServiceRequestActivityDto,
+  ResidentServiceRequestDto,
+  ResidentServiceRequestsWorkspaceDto,
+  ResidentStayDetailsDto,
+  ServiceRequestActivityEntryDto,
+  SubmitResidentMealRequestInput,
+  UpdateResidentSelfProfileInput,
+} from "@/types/entities";
+
+const processedMoveOutMutations = new Map<string, ResidentMoveOutRequestDto>();
+const processedSrCreateMutations = new Map<string, ResidentServiceRequestDto>();
+const processedSrFollowUpMutations = new Map<string, ResidentServiceRequestDto>();
+const processedMealReqMutations = new Map<string, ResidentMealRequestDto>();
+const processedProfileMutations = new Map<string, ResidentProfileDto>();
+
+function cloneData<T>(value: T): T {
+  return structuredClone(value);
+}
+
+function buildSuccess<T>(data: T): ApiResponse<T> {
+  return {
+    success: true,
+    data: cloneData(data),
+    meta: {
+      source: "mock",
+      timestamp: new Date().toISOString(),
+    },
+    requestId: generateRequestId("RESPORTAL"),
+  };
+}
+
+function buildError<T>(
+  status: 400 | 401 | 403 | 404 | 409 | 422 | 429 | 500,
+  message: string,
+  fieldErrors?: Record<string, string[]>,
+): ApiResponse<T> {
+  return {
+    success: false,
+    error: createApiErrorDetail(status, {
+      message,
+      fieldErrors,
+    }),
+    requestId: generateRequestId("RESPORTAL"),
+  };
+}
+
+function shouldSimulateFailure(flag?: boolean): boolean {
+  if (flag) return true;
+  if (typeof window !== "undefined") {
+    try {
+      if (window.sessionStorage.getItem("staynest:debug:failNextResidentAction") === "1") {
+        window.sessionStorage.removeItem("staynest:debug:failNextResidentAction");
+        return true;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return false;
+}
+
+function resolveAuthenticatedResident():
+  | { ok: true; resident: OwnerResidentDto; property: PropertySummaryDto }
+  | { ok: false; status: 401 | 403 | 404; message: string } {
+  hydrateRuntimeStore();
+  const activeId = runtimeResidentSessionState.activeResidentId?.trim();
+  if (!activeId) {
+    return {
+      ok: false,
+      status: 401,
+      message: "Active resident session is required. Sign in via Demo Login to access the Resident Portal.",
+    };
+  }
+
+  const resident = runtimeResidents.find((r) => r.id === activeId);
+  if (!resident) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Authenticated resident identity could not be verified.",
+    };
+  }
+  if (resident.residentStatus === "CANCELLED") {
+    return {
+      ok: false,
+      status: 403,
+      message: "Resident portal access is unavailable for cancelled bookings.",
+    };
+  }
+
+  const property = runtimeProperties.find((p) => p.id === resident.propertyId);
+  if (!property) {
+    return {
+      ok: false,
+      status: 404,
+      message: "Assigned resident property record was not found.",
+    };
+  }
+
+  return { ok: true, resident, property };
+}
+
+function resolvePropertyPublicSnapshot(property: PropertySummaryDto) {
+  const cmsRecord = runtimeCmsProperties.find((c) => c.propertyId === property.id);
+  const publishedCms =
+    cmsRecord?.publicationStatus === "PUBLISHED" ? cmsRecord.published : null;
+  const featured = MOCK_FEATURED_PROPERTIES.find((f) => f.id === property.id);
+  const settings =
+    runtimePropertySettings.find((s) => s.propertyId === property.id) ??
+    MOCK_PROPERTY_SETTINGS.find((s) => s.propertyId === property.id);
+  const ext = MOCK_PROPERTY_DETAIL_EXTENSIONS[property.slug];
+
+  return {
+    displayName: publishedCms?.profile.displayName ?? settings?.name ?? property.name,
+    accommodationTypeLabel:
+      publishedCms?.profile.accommodationTypeLabel ??
+      featured?.accommodationTypeLabel ??
+      "Resident Accommodation",
+    locality: publishedCms?.profile.locality ?? settings?.locality ?? property.locality,
+    city: publishedCms?.profile.city ?? settings?.city ?? property.city,
+    publicAddressNote:
+      publishedCms?.profile.publicAddressNote ??
+      ext?.publicAddressNote ??
+      settings?.addressLine ??
+      `${property.locality}, ${property.city}`,
+    contactPhone:
+      publishedCms?.profile.contactPhone ?? settings?.contactPhone ?? "Demo desk unavailable",
+    contactEmail:
+      publishedCms?.profile.contactEmail ?? settings?.contactEmail,
+    includedServices:
+      publishedCms?.profile.includedServices ??
+      ext?.pricingBreakdown.includedServices ??
+      [],
+    houseRules:
+      publishedCms?.profile.houseRules ??
+      ext?.houseRules ??
+      {},
+    customRuleHighlights:
+      publishedCms?.profile.customRuleHighlights.filter((r) => r.isPublished) ?? [],
+    amenityCodes:
+      publishedCms?.profile.amenityCodes ??
+      featured?.amenityCodes ??
+      [],
+  };
+}
+
+function resolveResidentBilling(
+  resident: OwnerResidentDto,
+  property: PropertySummaryDto,
+): ResidentPaymentsWorkspaceDto {
+  const linkedBooking: OwnerBookingDto | undefined = runtimeBookings.find(
+    (b) =>
+      b.propertyId === property.id &&
+      ((resident.sourceBookingId && b.id === resident.sourceBookingId) ||
+        (resident.sourceBookingReference &&
+          b.bookingReference === resident.sourceBookingReference)),
+  );
+
+  // Strictly scope payments to THIS resident OR their linked booking inside their assigned property.
+  const matchingPayments = runtimePayments
+    .filter(
+      (p) =>
+        p.propertyId === property.id &&
+        (p.residentId === resident.id ||
+          (linkedBooking && p.bookingId === linkedBooking.id)),
+    )
+    .sort((a, b) => b.paymentDate.localeCompare(a.paymentDate));
+
+  const mappedPayments: ResidentPaymentRecordDto[] = matchingPayments.map((p) => {
+    const status = p.recordedStatus as "RECORDED" | "REFUNDED" | "CANCELLED";
+    const receiptStatusLabel =
+      status === "RECORDED"
+        ? "Recorded · Printable receipt unavailable in demo"
+        : status === "REFUNDED"
+          ? "Refunded · Excluded from net paid"
+          : "Cancelled · Excluded from balance";
+
+    return {
+      id: p.id,
+      paymentReference: p.paymentReference,
+      bookingReference: p.bookingReference,
+      paymentDate: p.paymentDate,
+      amount: p.amount,
+      currency: "INR",
+      paymentModeLabel: p.paymentModeLabel,
+      categoryLabel: p.categoryLabel,
+      recordedStatus: status,
+      externalReference: p.externalReference,
+      receiptStatusLabel,
+      notes: p.notes,
+    };
+  });
+
+  const totalPayable = linkedBooking ? linkedBooking.pricing.totalPayable : 0;
+  const totalPaid = matchingPayments
+    .filter((p) => (p.recordedStatus as string) === "RECORDED")
+    .reduce((sum, p) => sum + p.amount, 0);
+  const outstandingAmount = linkedBooking ? Math.max(0, totalPayable - totalPaid) : 0;
+
+  let paymentStatus: BookingPaymentStatus | "NO_LINKED_BOOKING" = "NO_LINKED_BOOKING";
+  if (linkedBooking) {
+    if (outstandingAmount === 0 && totalPayable > 0) {
+      paymentStatus = "PAID";
+    } else if (totalPaid > 0 && outstandingAmount > 0) {
+      paymentStatus = "PART_PAID";
+    } else {
+      paymentStatus = "UNPAID";
+    }
+  }
+
+  // Only surface a concrete due date if a linked booking has an unpaid balance and an actual move-in settlement date.
+  const nextPaymentDueDate =
+    linkedBooking && outstandingAmount > 0 ? linkedBooking.moveInDate : undefined;
+
+  return {
+    residentReference: resident.residentReference,
+    propertyName: property.name,
+    hasLinkedBooking: Boolean(linkedBooking),
+    linkedBookingReference: linkedBooking?.bookingReference,
+    totalPayable,
+    totalPaid,
+    outstandingAmount,
+    paymentStatus,
+    nextPaymentDueDate,
+    payments: mappedPayments,
+    demoLimitationNote:
+      "Payment history reflects verified owner-recorded demo entries from Finance. Online payment checkout, recurring automated invoicing, and PDF receipt generation are deferred to backend billing integration.",
+  };
+}
+
+function toResidentSafeServiceRequest(
+  sr: OwnerServiceRequestDto,
+  resident: OwnerResidentDto,
+): ResidentServiceRequestDto {
+  const safeActivities: ResidentServiceRequestActivityDto[] = sr.activityLog
+    .filter((entry) => {
+      // Never expose internal owner/staff work notes to resident portal.
+      if (entry.entryType === "WORK_NOTE") {
+        return entry.actorLabel.startsWith(resident.fullName);
+      }
+      return true;
+    })
+    .map((entry) => ({
+      id: entry.id,
+      entryType: entry.entryType,
+      action: entry.action,
+      fromStatus: entry.fromStatus,
+      toStatus: entry.toStatus,
+      noteText:
+        entry.actorLabel.startsWith(resident.fullName)
+          ? entry.noteText
+          : entry.entryType === "STATUS_CHANGE" && entry.toStatus === "RESOLVED"
+            ? entry.noteText
+            : undefined,
+      timestampIso: entry.timestampIso,
+      actorLabel: entry.actorLabel.startsWith(resident.fullName)
+        ? "You (Resident)"
+        : "Property Team",
+    }));
+
+  return {
+    id: sr.id,
+    requestReference: sr.requestReference,
+    propertyId: sr.propertyId,
+    propertyName: sr.propertyName,
+    title: sr.title,
+    description: sr.description,
+    categoryCode: sr.categoryCode,
+    categoryLabel: sr.categoryLabel,
+    priority: sr.priority,
+    status: sr.status,
+    roomNo: sr.roomNo,
+    reportedDate: sr.reportedDate,
+    reportedAtIso: sr.reportedAtIso,
+    targetResolutionDate: sr.targetResolutionDate,
+    resolvedAtIso: sr.resolvedAtIso,
+    resolutionNotes: sr.resolutionNotes,
+    createdBy: sr.createdBy.startsWith(resident.fullName)
+      ? "Submitted via Resident Portal"
+      : "Logged on your behalf by Property Desk",
+    updatedAtIso: sr.updatedAtIso,
+    activityLog: safeActivities,
+  };
+}
+
+function nextSequenceRef(refs: string[], prefix: string): string {
+  const regex = new RegExp(`${prefix}-\\d{4}-(\\d+)`);
+  const nums = refs
+    .map((r) => {
+      const m = r.match(regex);
+      return m ? Number(m[1]) : 0;
+    })
+    .filter((n) => !Number.isNaN(n));
+  const nextNum = (nums.length > 0 ? Math.max(...nums) : 0) + 1;
+  return `${prefix}-2026-${String(nextNum).padStart(4, "0")}`;
+}
+
+export class MockResidentPortalRepository implements IResidentPortalRepository {
+  async getDashboard(): Promise<ApiResponse<ResidentDashboardDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const pub = resolvePropertyPublicSnapshot(property);
+    const billing = resolveResidentBilling(resident, property);
+    const firstName = resident.fullName.trim().split(/\s+/)[0] || resident.fullName;
+
+    const residentRequests = runtimeServiceRequests
+      .filter((sr) => sr.propertyId === property.id && sr.residentId === resident.id)
+      .sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .map((sr) => toResidentSafeServiceRequest(sr, resident));
+
+    const openRequests = residentRequests.filter((sr) =>
+      isServiceRequestUnresolved(sr.status),
+    );
+    const resolvedRequests = residentRequests.filter(
+      (sr) => sr.status === "RESOLVED" || sr.status === "CLOSED",
+    );
+
+    const mealCfg = runtimePropertyMealConfigs.find((c) => c.propertyId === property.id);
+    const mealsServiceEnabled = mealCfg?.mealsServiceEnabled ?? false;
+
+    const activeSubscription = mealsServiceEnabled
+      ? runtimeMealSubscriptions.find(
+          (sub) =>
+            sub.propertyId === property.id &&
+            sub.residentId === resident.id &&
+            (sub.status === "ACTIVE" || sub.status === "PAUSED"),
+        )
+      : undefined;
+
+    const pendingMealReq = runtimeResidentMealRequests.find(
+      (mr) =>
+        mr.propertyId === property.id &&
+        mr.residentId === resident.id &&
+        mr.status === "PENDING_OWNER_REVIEW",
+    );
+
+    const todayPublishedMeals = mealsServiceEnabled
+      ? runtimeMealSchedules
+          .filter(
+            (s) =>
+              s.propertyId === property.id &&
+              s.publishStatus === "PUBLISHED",
+          )
+          .slice(0, 4)
+      : [];
+
+    const pendingMoveOutRequest = runtimeResidentMoveOutRequests.find(
+      (req) =>
+        req.propertyId === property.id &&
+        req.residentId === resident.id &&
+        req.status === "PENDING_OWNER_REVIEW",
+    );
+
+    return buildSuccess({
+      resident: {
+        id: resident.id,
+        residentReference: resident.residentReference,
+        fullName: resident.fullName,
+        firstName,
+        phone: resident.phone,
+        email: resident.email,
+        residentStatus: resident.residentStatus,
+        origin: resident.origin,
+      },
+      property: {
+        id: property.id,
+        code: property.code,
+        name: pub.displayName,
+        slug: property.slug,
+        locality: pub.locality,
+        city: pub.city,
+        accommodationTypeLabel: pub.accommodationTypeLabel,
+        contactPhone: pub.contactPhone,
+        contactEmail: pub.contactEmail,
+      },
+      stay: {
+        roomCategoryId: resident.roomCategoryId,
+        roomCategoryName: resident.roomCategoryName,
+        sharingLabel: resident.sharingLabel,
+        occupancyMode: resident.occupancyMode,
+        assignedRoomNo: resident.assignedRoomNo,
+        assignedBedLabel: resident.assignedBedLabel,
+        moveInDate: resident.moveInDate,
+        expectedMoveOutDate: resident.expectedMoveOutDate,
+        noticeDate: resident.noticeDate,
+        monthlyRent: resident.monthlyRent,
+        securityDeposit: resident.securityDeposit,
+      },
+      billing: {
+        totalPayable: billing.totalPayable,
+        totalPaid: billing.totalPaid,
+        outstandingAmount: billing.outstandingAmount,
+        paymentStatus: billing.paymentStatus,
+        nextPaymentDueDate: billing.nextPaymentDueDate,
+        hasLinkedBooking: billing.hasLinkedBooking,
+        linkedBookingReference: billing.linkedBookingReference,
+        recentPayments: billing.payments.slice(0, 4),
+      },
+      meals: {
+        mealsServiceEnabled,
+        activeSubscription,
+        pendingRequest: pendingMealReq,
+        todayPublishedMeals,
+      },
+      serviceRequests: {
+        openCount: openRequests.length,
+        resolvedCount: resolvedRequests.length,
+        recentRequests: residentRequests.slice(0, 4),
+      },
+      pendingMoveOutRequest,
+    });
+  }
+
+  async getStayDetails(): Promise<ApiResponse<ResidentStayDetailsDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+    const pub = resolvePropertyPublicSnapshot(property);
+
+    const moveOutRequests = runtimeResidentMoveOutRequests
+      .filter((r) => r.propertyId === property.id && r.residentId === resident.id)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+
+    const hasPendingMoveOut = moveOutRequests.some(
+      (r) => r.status === "PENDING_OWNER_REVIEW",
+    );
+
+    return buildSuccess({
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      fullName: resident.fullName,
+      residentStatus: resident.residentStatus,
+      property: {
+        id: property.id,
+        code: property.code,
+        name: pub.displayName,
+        slug: property.slug,
+        locality: pub.locality,
+        city: pub.city,
+        accommodationTypeLabel: pub.accommodationTypeLabel,
+        publicAddressNote: pub.publicAddressNote,
+        contactPhone: pub.contactPhone,
+        contactEmail: pub.contactEmail,
+      },
+      roomCategoryName: resident.roomCategoryName,
+      sharingLabel: resident.sharingLabel,
+      occupancyMode: resident.occupancyMode,
+      assignedRoomNo: resident.assignedRoomNo,
+      assignedBedLabel: resident.assignedBedLabel,
+      moveInDate: resident.moveInDate,
+      expectedMoveOutDate: resident.expectedMoveOutDate,
+      noticeDate: resident.noticeDate,
+      noticeReason: resident.noticeReason,
+      monthlyRent: resident.monthlyRent,
+      securityDeposit: resident.securityDeposit,
+      includedServices: pub.includedServices,
+      houseRules: pub.houseRules,
+      moveOutRequests,
+      canSubmitMoveOutRequest:
+        resident.residentStatus === "ACTIVE" && !hasPendingMoveOut,
+    });
+  }
+
+  async requestMoveOutNotice(
+    input: RequestResidentMoveOutNoticeInput,
+  ): Promise<ApiResponse<ResidentMoveOutRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedMoveOutMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedMoveOutMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to submit move-out notice request right now (simulated failure). Please retry.",
+      );
+    }
+
+    if (resident.residentStatus !== "ACTIVE") {
+      return buildError(
+        422,
+        `Move-out notice requests can only be submitted while stay status is Active (current status: ${resident.residentStatus}).`,
+      );
+    }
+
+    const existingPending = runtimeResidentMoveOutRequests.find(
+      (r) =>
+        r.residentId === resident.id &&
+        r.propertyId === property.id &&
+        r.status === "PENDING_OWNER_REVIEW",
+    );
+    if (existingPending) {
+      return buildError(
+        409,
+        `A move-out notice request (${existingPending.requestReference}) is already awaiting Owner review.`,
+      );
+    }
+
+    const cleanDate = input.expectedMoveOutDate.trim();
+    const todayIso = getTodayIsoDate();
+    if (!isValidCalendarIsoDate(cleanDate) || cleanDate < todayIso) {
+      return buildError(422, "Provide a valid upcoming expected move-out date.", {
+        expectedMoveOutDate: ["Expected move-out date cannot be in the past."],
+      });
+    }
+    if (input.reason.trim().length < 10) {
+      return buildError(422, "Please describe the move-out reason (at least 10 characters).", {
+        reason: ["Reason must be at least 10 characters."],
+      });
+    }
+
+    const now = new Date().toISOString();
+    const requestRef = nextSequenceRef(
+      runtimeResidentMoveOutRequests.map((r) => r.requestReference),
+      "MOR",
+    );
+
+    const requestRecord: ResidentMoveOutRequestDto = {
+      id: `mor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      requestReference: requestRef,
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      propertyId: property.id,
+      expectedMoveOutDate: cleanDate,
+      reason: input.reason.trim(),
+      status: "PENDING_OWNER_REVIEW",
+      createdAtIso: now,
+      isDemoMock: true,
+    };
+
+    // Important: Do NOT release assigned room/bed or auto-complete checkout!
+    // Owner reviews and processes official NOTICE_PERIOD / check-out in /admin/residents.
+    runtimeResidentMoveOutRequests.unshift(requestRecord);
+    resident.activityLog.unshift({
+      id: `res_act_mor_${Date.now()}`,
+      timestampIso: now,
+      actorLabel: `${resident.fullName} (Resident Portal)`,
+      action: `Submitted move-out notice request ${requestRef} for owner review`,
+      note: `Requested move-out on ${cleanDate}: ${requestRecord.reason}`,
+    });
+    resident.updatedAtIso = now;
+
+    persistRuntimeResidentRequests();
+    persistRuntimeResidents();
+
+    if (input.idempotencyKey) {
+      processedMoveOutMutations.set(input.idempotencyKey, cloneData(requestRecord));
+    }
+    return buildSuccess(requestRecord);
+  }
+
+  async getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+    return buildSuccess(resolveResidentBilling(resident, property));
+  }
+
+  async getServiceRequestsWorkspace(): Promise<
+    ApiResponse<ResidentServiceRequestsWorkspaceDto>
+  > {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const categoryOptions = runtimeMasters
+      .filter((m) => m.group === "SERVICE_CATEGORY" && m.isActive)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+
+    const requests = runtimeServiceRequests
+      .filter((sr) => sr.propertyId === property.id && sr.residentId === resident.id)
+      .sort((a, b) => b.updatedAtIso.localeCompare(a.updatedAtIso))
+      .map((sr) => toResidentSafeServiceRequest(sr, resident));
+
+    return buildSuccess({
+      residentReference: resident.residentReference,
+      propertyId: property.id,
+      propertyName: property.name,
+      assignedRoomNo: resident.assignedRoomNo,
+      requests,
+      categoryOptions,
+      allowedPriorities: SERVICE_REQUEST_PRIORITIES.map((p) => p.code),
+    });
+  }
+
+  async getServiceRequestById(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentServiceRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const found = runtimeServiceRequests.find((sr) => sr.id === requestId.trim());
+    if (!found) {
+      return buildError(404, "Service request not found.");
+    }
+    if (found.residentId !== resident.id || found.propertyId !== property.id) {
+      return buildError(
+        403,
+        "You are not authorized to access a service request belonging to another resident or property.",
+      );
+    }
+
+    return buildSuccess(toResidentSafeServiceRequest(found, resident));
+  }
+
+  async createServiceRequest(
+    input: CreateResidentServiceRequestInput,
+  ): Promise<ApiResponse<ResidentServiceRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedSrCreateMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedSrCreateMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to submit service request right now (simulated failure). Your inputs are preserved — please retry.",
+      );
+    }
+
+    const title = input.title.trim();
+    const description = input.description.trim();
+    const fieldErrors: Record<string, string[]> = {};
+
+    if (title.length < 5) {
+      fieldErrors.title = ["Issue title must be at least 5 characters."];
+    }
+    if (description.length < 12) {
+      fieldErrors.description = ["Description must be at least 12 characters."];
+    }
+    const categoryMaster = runtimeMasters.find(
+      (m) =>
+        m.group === "SERVICE_CATEGORY" &&
+        m.isActive &&
+        m.code === input.categoryCode.trim(),
+    );
+    if (!categoryMaster) {
+      fieldErrors.categoryCode = ["Select a valid active service category."];
+    }
+    if (!SERVICE_REQUEST_PRIORITIES.some((p) => p.code === input.priority)) {
+      fieldErrors.priority = ["Select a valid priority level."];
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      return buildError(422, "Please fix highlighted service request fields.", fieldErrors);
+    }
+
+    const linkedRoom = resident.assignedRoomId
+      ? runtimeRooms.find(
+          (room) => room.id === resident.assignedRoomId && room.propertyId === property.id,
+        )
+      : undefined;
+
+    const now = new Date().toISOString();
+    const todayIso = getTodayIsoDate();
+    const requestReference = nextSequenceRef(
+      runtimeServiceRequests.map((s) => s.requestReference),
+      "SR",
+    );
+    const srId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const actor = `${resident.fullName} (Resident Portal)`;
+
+    const created: OwnerServiceRequestDto = {
+      id: srId,
+      requestReference,
+      propertyId: property.id,
+      propertyName: property.name,
+      propertyCode: property.code,
+      title,
+      description,
+      categoryCode: categoryMaster!.code,
+      categoryLabel: categoryMaster!.label,
+      priority: input.priority,
+      status: "NEW",
+      // Strict identity binding: always bind authenticated resident and their assigned property/room
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      residentName: resident.fullName,
+      roomId: linkedRoom?.id ?? resident.assignedRoomId,
+      roomNo: linkedRoom?.roomNo ?? resident.assignedRoomNo,
+      reportedDate: todayIso,
+      reportedAtIso: now,
+      isOverdue: false,
+      createdBy: actor,
+      updatedBy: actor,
+      createdAtIso: now,
+      updatedAtIso: now,
+      activityLog: [
+        {
+          id: `sr_act_${Date.now()}`,
+          requestId: srId,
+          entryType: "CREATED",
+          action: "Resident submitted service request via portal",
+          toStatus: "NEW",
+          timestampIso: now,
+          actorLabel: actor,
+        },
+      ],
+      isDemoMock: true,
+    };
+
+    runtimeServiceRequests.unshift(created);
+    persistRuntimeServiceRequests();
+
+    const safeDto = toResidentSafeServiceRequest(created, resident);
+    if (input.idempotencyKey) {
+      processedSrCreateMutations.set(input.idempotencyKey, cloneData(safeDto));
+    }
+    return buildSuccess(safeDto);
+  }
+
+  async addServiceRequestFollowUp(
+    input: AddResidentServiceFollowUpInput,
+  ): Promise<ApiResponse<ResidentServiceRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedSrFollowUpMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedSrFollowUpMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to post follow-up note right now (simulated failure). Please retry.",
+      );
+    }
+
+    const sr = runtimeServiceRequests.find((item) => item.id === input.requestId.trim());
+    if (!sr) return buildError(404, "Service request not found.");
+
+    if (sr.residentId !== resident.id || sr.propertyId !== property.id) {
+      return buildError(
+        403,
+        "You cannot post follow-up details on another resident's service request.",
+      );
+    }
+
+    if (sr.status === "CLOSED" || sr.status === "CANCELLED") {
+      return buildError(
+        409,
+        `Cannot add follow-up notes after a request is ${sr.status.toLowerCase()}.`,
+      );
+    }
+
+    const noteText = input.noteText.trim();
+    if (noteText.length < 5) {
+      return buildError(422, "Follow-up message must be at least 5 characters.", {
+        noteText: ["Enter at least 5 characters."],
+      });
+    }
+
+    const now = new Date().toISOString();
+    const actor = `${resident.fullName} (Resident Portal)`;
+    const noteEntry: ServiceRequestActivityEntryDto = {
+      id: `sr_act_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      requestId: sr.id,
+      entryType: "WORK_NOTE",
+      action: "Resident added follow-up note",
+      noteText,
+      timestampIso: now,
+      actorLabel: actor,
+    };
+
+    sr.activityLog.unshift(noteEntry);
+    sr.updatedAtIso = now;
+    sr.updatedBy = actor;
+    persistRuntimeServiceRequests();
+
+    const safeDto = toResidentSafeServiceRequest(sr, resident);
+    if (input.idempotencyKey) {
+      processedSrFollowUpMutations.set(input.idempotencyKey, cloneData(safeDto));
+    }
+    return buildSuccess(safeDto);
+  }
+
+  async getMealsWorkspace(): Promise<ApiResponse<ResidentMealsWorkspaceDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const mealCfg = runtimePropertyMealConfigs.find((c) => c.propertyId === property.id);
+    const mealsServiceEnabled = mealCfg?.mealsServiceEnabled ?? false;
+
+    const weeklySchedules = mealsServiceEnabled
+      ? runtimeMealSchedules
+          .filter(
+            (s) => s.propertyId === property.id && s.publishStatus === "PUBLISHED",
+          )
+          .sort((a, b) => a.scheduleDate.localeCompare(b.scheduleDate))
+      : [];
+
+    const availablePlans = mealsServiceEnabled
+      ? runtimeMealPlans.filter(
+          (p) => p.propertyId === property.id && p.status === "ACTIVE",
+        )
+      : [];
+
+    const residentSubscriptions = runtimeMealSubscriptions
+      .filter((s) => s.propertyId === property.id && s.residentId === resident.id)
+      .sort((a, b) => b.startDate.localeCompare(a.startDate));
+
+    const currentSubscription = residentSubscriptions.find(
+      (s) => s.status === "ACTIVE" || s.status === "PAUSED",
+    );
+
+    const attendanceHistory = runtimeMealAttendance
+      .filter((a) => a.propertyId === property.id && a.residentId === resident.id)
+      .sort((a, b) => b.attendanceDate.localeCompare(a.attendanceDate));
+
+    const mealRequests = runtimeResidentMealRequests
+      .filter((r) => r.propertyId === property.id && r.residentId === resident.id)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+
+    return buildSuccess({
+      propertyId: property.id,
+      propertyName: property.name,
+      mealsServiceEnabled,
+      mealPolicyNote:
+        mealCfg?.mealPolicyNote ??
+        "In-house meal plan policy details are managed by your property desk.",
+      weeklySchedules,
+      availablePlans,
+      currentSubscription,
+      subscriptionHistory: residentSubscriptions,
+      attendanceHistory,
+      mealRequests,
+    });
+  }
+
+  async submitMealRequest(
+    input: SubmitResidentMealRequestInput,
+  ): Promise<ApiResponse<ResidentMealRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedMealReqMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedMealReqMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to submit meal change request right now (simulated failure). Please retry.",
+      );
+    }
+
+    const mealCfg = runtimePropertyMealConfigs.find((c) => c.propertyId === property.id);
+    if (!mealCfg?.mealsServiceEnabled) {
+      return buildError(
+        422,
+        "In-house meal service is currently disabled for your property.",
+      );
+    }
+
+    const duplicatePending = runtimeResidentMealRequests.find(
+      (mr) =>
+        mr.residentId === resident.id &&
+        mr.propertyId === property.id &&
+        mr.status === "PENDING_OWNER_REVIEW",
+    );
+    if (duplicatePending) {
+      return buildError(
+        409,
+        `You already have a pending meal request (${duplicatePending.requestReference}) awaiting property review.`,
+      );
+    }
+
+    if (input.reason.trim().length < 8) {
+      return buildError(422, "Please provide a short note (at least 8 characters).", {
+        reason: ["Note must be at least 8 characters."],
+      });
+    }
+
+    const residentSubs = runtimeMealSubscriptions.filter(
+      (s) => s.propertyId === property.id && s.residentId === resident.id,
+    );
+    const activeSub = residentSubs.find((s) => s.status === "ACTIVE");
+    const pausedSub = residentSubs.find((s) => s.status === "PAUSED");
+
+    let targetPlanName: string | undefined;
+    if (input.requestType === "ENROLL") {
+      if (activeSub || pausedSub) {
+        return buildError(
+          409,
+          "You already have an active or paused meal subscription. Submit a pause/cancel request first.",
+        );
+      }
+      const plan = runtimeMealPlans.find(
+        (p) =>
+          p.id === input.mealPlanId?.trim() &&
+          p.propertyId === property.id &&
+          p.status === "ACTIVE",
+      );
+      if (!plan) {
+        return buildError(422, "Selected meal plan is unavailable for your property.", {
+          mealPlanId: ["Select an active meal plan for your property."],
+        });
+      }
+      targetPlanName = plan.name;
+
+      if (input.preferredStartDate?.trim()) {
+        const dt = input.preferredStartDate.trim();
+        if (!isValidCalendarIsoDate(dt) || dt < getTodayIsoDate()) {
+          return buildError(422, "Preferred start date cannot be in the past.", {
+            preferredStartDate: ["Select today or a future date."],
+          });
+        }
+      }
+    } else if (input.requestType === "PAUSE") {
+      if (!activeSub) {
+        return buildError(422, "Pause requests require an Active meal subscription.");
+      }
+      targetPlanName = activeSub.mealPlanName;
+    } else if (input.requestType === "RESUME") {
+      if (!pausedSub) {
+        return buildError(422, "Resume requests require a Paused meal subscription.");
+      }
+      targetPlanName = pausedSub.mealPlanName;
+    } else if (input.requestType === "CANCEL") {
+      const targetSub = activeSub ?? pausedSub;
+      if (!targetSub) {
+        return buildError(422, "No active or paused meal subscription found to cancel.");
+      }
+      targetPlanName = targetSub.mealPlanName;
+    }
+
+    const now = new Date().toISOString();
+    const requestReference = nextSequenceRef(
+      runtimeResidentMealRequests.map((r) => r.requestReference),
+      "MRQ",
+    );
+
+    const reqRecord: ResidentMealRequestDto = {
+      id: `mrq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      requestReference,
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      residentName: resident.fullName,
+      propertyId: property.id,
+      requestType: input.requestType,
+      mealPlanId: input.mealPlanId?.trim() || undefined,
+      mealPlanName: targetPlanName,
+      preferredStartDate: input.preferredStartDate?.trim() || undefined,
+      dietaryPreference: input.dietaryPreference?.trim() || undefined,
+      reason: input.reason.trim(),
+      status: "PENDING_OWNER_REVIEW",
+      createdAtIso: now,
+      isDemoMock: true,
+    };
+
+    // Important: NEVER silently auto-approve subscriptions, auto-log attendance, or mutate inventory/finance!
+    runtimeResidentMealRequests.unshift(reqRecord);
+    persistRuntimeResidentRequests();
+
+    if (input.idempotencyKey) {
+      processedMealReqMutations.set(input.idempotencyKey, cloneData(reqRecord));
+    }
+    return buildSuccess(reqRecord);
+  }
+
+  async cancelPendingMealRequest(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentMealRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const req = runtimeResidentMealRequests.find((r) => r.id === requestId.trim());
+    if (!req) return buildError(404, "Meal request not found.");
+    if (req.residentId !== resident.id || req.propertyId !== property.id) {
+      return buildError(403, "Not authorized to modify another resident's meal request.");
+    }
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return buildError(409, "Only pending meal requests can be withdrawn.");
+    }
+
+    req.status = "CANCELLED_BY_RESIDENT";
+    persistRuntimeResidentRequests();
+    return buildSuccess(req);
+  }
+
+  async getNoticesWorkspace(): Promise<ApiResponse<ResidentNoticesWorkspaceDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { property } = auth;
+    const pub = resolvePropertyPublicSnapshot(property);
+    const mealCfg = runtimePropertyMealConfigs.find((c) => c.propertyId === property.id);
+
+    const facilities = MOCK_PUBLIC_AMENITIES.filter(
+      (am) => am.isActive && pub.amenityCodes.includes(am.code),
+    ).sort((a, b) => a.sortOrder - b.sortOrder);
+
+    return buildSuccess({
+      property: {
+        id: property.id,
+        name: pub.displayName,
+        locality: pub.locality,
+        city: pub.city,
+        publicAddressNote: pub.publicAddressNote,
+        contactPhone: pub.contactPhone,
+        contactEmail: pub.contactEmail,
+      },
+      // Honest empty state: no separate Owner Announcement CMS exists yet.
+      announcements: [],
+      houseRules: pub.houseRules,
+      customRuleHighlights: pub.customRuleHighlights.map((r) => ({
+        id: r.id,
+        title: r.title,
+        summary: r.summary,
+      })),
+      mealsServiceEnabled: mealCfg?.mealsServiceEnabled ?? false,
+      mealPolicyNote:
+        mealCfg?.mealPolicyNote ??
+        "Refer to weekly menu timings published for your residence.",
+      facilities,
+    });
+  }
+
+  async getProfile(): Promise<ApiResponse<ResidentProfileDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    return buildSuccess({
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      fullName: resident.fullName,
+      phone: resident.phone,
+      email: resident.email ?? "",
+      permanentAddress: resident.permanentAddress ?? "",
+      propertyId: property.id,
+      propertyName: property.name,
+      propertyCode: property.code,
+      residentStatus: resident.residentStatus,
+      demoAccountEmail:
+        resident.email ?? `${resident.residentReference.toLowerCase()}@example.test`,
+      demoRoleLabel: "RESIDENT · Demo Account",
+    });
+  }
+
+  async updateSelfProfile(
+    input: UpdateResidentSelfProfileInput,
+  ): Promise<ApiResponse<ResidentProfileDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedProfileMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedProfileMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to update contact details right now (simulated failure). Please retry.",
+      );
+    }
+
+    const cleanPhone = input.phone.trim();
+    const cleanEmail = input.email?.trim() ?? "";
+    const cleanAddress = input.permanentAddress?.trim() ?? "";
+    const fieldErrors: Record<string, string[]> = {};
+
+    if (!indianPhoneSchema.safeParse(cleanPhone).success) {
+      fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number."];
+    }
+    if (cleanEmail && !emailSchema.safeParse(cleanEmail).success) {
+      fieldErrors.email = ["Enter a valid email address."];
+    }
+    if (cleanAddress.length > 240) {
+      fieldErrors.permanentAddress = ["Permanent address must be under 240 characters."];
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      return buildError(422, "Please correct highlighted profile fields.", fieldErrors);
+    }
+
+    // Only update resident's own safe self-service fields; stay, room, rent, status, and emergency contacts remain protected.
+    const now = new Date().toISOString();
+    resident.phone = cleanPhone;
+    resident.email = cleanEmail || undefined;
+    resident.permanentAddress = cleanAddress || undefined;
+    resident.updatedAtIso = now;
+    resident.activityLog.unshift({
+      id: `res_act_prof_${Date.now()}`,
+      timestampIso: now,
+      actorLabel: `${resident.fullName} (Resident Portal)`,
+      action: "Updated self-service contact details",
+    });
+    persistRuntimeResidents();
+
+    const dto: ResidentProfileDto = {
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      fullName: resident.fullName,
+      phone: resident.phone,
+      email: resident.email ?? "",
+      permanentAddress: resident.permanentAddress ?? "",
+      propertyId: property.id,
+      propertyName: property.name,
+      propertyCode: property.code,
+      residentStatus: resident.residentStatus,
+      demoAccountEmail:
+        resident.email ?? `${resident.residentReference.toLowerCase()}@example.test`,
+      demoRoleLabel: "RESIDENT · Demo Account",
+    };
+
+    if (input.idempotencyKey) {
+      processedProfileMutations.set(input.idempotencyKey, cloneData(dto));
+    }
+    return buildSuccess(dto);
+  }
+}
