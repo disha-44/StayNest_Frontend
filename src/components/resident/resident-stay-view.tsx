@@ -14,7 +14,7 @@ import {
   Phone,
   ShieldCheck,
 } from "lucide-react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { useResidentPortal } from "@/app/(resident)/portal/resident-context";
 import { ErrorState } from "@/components/feedback/error-state";
 import { CardSkeleton } from "@/components/feedback/skeleton";
@@ -38,7 +38,9 @@ import { formatDateLabel, formatWholeMoney } from "@/lib/utils/format";
 import {
   residentMoveOutRequestSchema,
   residentPortalService,
+  residentRenewalRequestSchema,
   type ResidentMoveOutRequestFormValues,
+  type ResidentRenewalRequestFormValues,
   type ResidentStayDetailsDto,
 } from "@/modules/residents";
 
@@ -51,6 +53,7 @@ export function ResidentStayView() {
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
   const [requestId, setRequestId] = React.useState<string | undefined>(undefined);
   const [dialogOpen, setDialogOpen] = React.useState(false);
+  const [renewalDialogOpen, setRenewalDialogOpen] = React.useState(false);
 
   const loadStay = React.useCallback(async () => {
     const res = await residentPortalService.getStayDetails();
@@ -106,6 +109,24 @@ export function ResidentStayView() {
     await Promise.all([loadStay(), refreshResidentContext()]);
   };
 
+  const handleWithdrawRenewal = async (reqId: string) => {
+    const res = await residentPortalService.cancelPendingRenewalRequest(reqId);
+    if (!res.success) {
+      notify({
+        variant: "error",
+        title: "Could not withdraw extension request",
+        description: res.error.message,
+      });
+      return;
+    }
+    notify({
+      variant: "default",
+      title: "Extension request withdrawn",
+      description: `${res.data.requestReference} has been withdrawn cleanly.`,
+    });
+    await Promise.all([loadStay(), refreshResidentContext()]);
+  };
+
   if (isLoading && !stay) {
     return (
       <div className="space-y-4">
@@ -142,6 +163,12 @@ export function ResidentStayView() {
 
         <div className="flex flex-wrap items-center gap-2.5">
           <StatusBadge status={stay.residentStatus} />
+          {stay.canSubmitRenewalRequest && (
+            <Button variant="primary" onClick={() => setRenewalDialogOpen(true)}>
+              <CalendarClock className="h-4 w-4" />
+              Request Stay Extension
+            </Button>
+          )}
           {stay.canSubmitMoveOutRequest && (
             <Button variant="outline" onClick={() => setDialogOpen(true)}>
               <CalendarClock className="h-4 w-4" />
@@ -303,6 +330,63 @@ export function ResidentStayView() {
         </Card>
       </div>
 
+      {/* Stay Extension / Renewal History */}
+      {stay.renewalRequests.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              Stay Extension &amp; Renewal Requests
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {stay.renewalRequests.map((req) => (
+              <div
+                key={req.id}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-border bg-muted/20 px-4 py-3 text-sm"
+              >
+                <div className="space-y-0.5">
+                  <p className="font-semibold text-foreground">
+                    <span className="font-mono">{req.requestReference}</span> · Extend from{" "}
+                    {formatDateLabel(req.previousEndDate)} to{" "}
+                    {formatDateLabel(req.requestedNewEndDate)} (+{req.additionalDays} days)
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Estimate:{" "}
+                    {req.estimatedExtensionAmount !== undefined
+                      ? `${formatWholeMoney(req.estimatedExtensionAmount)} (${req.status === "APPROVED" ? "Approved dates applied" : "Estimate until approved"})`
+                      : "Manual pricing review"}
+                    {req.residentNote ? ` · Note: ${req.residentNote}` : ""}
+                  </p>
+                  {req.rejectionReason && (
+                    <p className="text-xs text-red-700">
+                      Rejection reason: {req.rejectionReason}
+                    </p>
+                  )}
+                  {req.reviewedAtIso && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Decision updated: {formatDateLabel(req.reviewedAtIso.slice(0, 10))}
+                    </p>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge status={req.status} />
+                  {req.status === "PENDING_OWNER_REVIEW" && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => void handleWithdrawRenewal(req.id)}
+                    >
+                      Withdraw
+                    </Button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
       {/* Move-out Notice History */}
       {stay.moveOutRequests.length > 0 && (
         <Card>
@@ -391,6 +475,23 @@ export function ResidentStayView() {
               variant: "success",
               title: "Move-out notice request submitted",
               description: `Reference ${ref} logged for Owner review. Your room & bed remain occupied until formal check-out.`,
+            });
+            await Promise.all([loadStay(), refreshResidentContext()]);
+          }}
+        />
+      )}
+
+      {renewalDialogOpen && stay.expectedMoveOutDate && (
+        <StayExtensionDialog
+          open={renewalDialogOpen}
+          onOpenChange={setRenewalDialogOpen}
+          currentEndDate={stay.expectedMoveOutDate}
+          monthlyRent={stay.monthlyRent}
+          onSubmitted={async (ref) => {
+            notify({
+              variant: "success",
+              title: "Stay extension request submitted",
+              description: `Reference ${ref} logged for Owner review. Your stay dates remain unchanged until approved.`,
             });
             await Promise.all([loadStay(), refreshResidentContext()]);
           }}
@@ -506,6 +607,174 @@ function MoveOutNoticeDialog({
             <Button type="submit" disabled={isSubmitting}>
               {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
               Submit Notice Request
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function addDaysToIso(baseIso: string, days: number): string {
+  const [y, m, d] = baseIso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y || 2026, (m || 1) - 1, (d || 1) + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function computeAdditionalDays(startIso: string, endIso: string): number {
+  const [sy, sm, sd] = startIso.split("-").map(Number);
+  const [ey, em, ed] = endIso.split("-").map(Number);
+  if (!ey || !em || !ed) return 0;
+  const startUtc = Date.UTC(sy, (sm || 1) - 1, sd || 1);
+  const endUtc = Date.UTC(ey, (em || 1) - 1, ed || 1);
+  return Math.max(0, Math.round((endUtc - startUtc) / 86_400_000));
+}
+
+function StayExtensionDialog({
+  open,
+  onOpenChange,
+  currentEndDate,
+  monthlyRent,
+  onSubmitted,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  currentEndDate: string;
+  monthlyRent: number;
+  onSubmitted: (ref: string) => Promise<void>;
+}) {
+  const [submitError, setSubmitError] = React.useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = React.useState(false);
+
+  const form = useForm<ResidentRenewalRequestFormValues>({
+    resolver: zodResolver(residentRenewalRequestSchema),
+    defaultValues: {
+      requestedNewEndDate: addDaysToIso(currentEndDate, 30),
+      note: "",
+    },
+  });
+
+  const watchedNewEndDate = useWatch({
+    control: form.control,
+    name: "requestedNewEndDate",
+  });
+  const additionalDays =
+    watchedNewEndDate && watchedNewEndDate > currentEndDate
+      ? computeAdditionalDays(currentEndDate, watchedNewEndDate)
+      : 0;
+  const estimatedCost =
+    monthlyRent > 0 && additionalDays > 0
+      ? Math.round((monthlyRent / 30) * additionalDays)
+      : undefined;
+
+  const handleSubmit = form.handleSubmit(async (values) => {
+    if (isSubmitting) return;
+    if (values.requestedNewEndDate <= currentEndDate) {
+      form.setError("requestedNewEndDate", {
+        message: `Select a date strictly after ${currentEndDate}.`,
+      });
+      return;
+    }
+    setIsSubmitting(true);
+    setSubmitError(null);
+
+    const res = await residentPortalService.submitRenewalRequest({
+      requestedNewEndDate: values.requestedNewEndDate,
+      note: values.note,
+    });
+
+    setIsSubmitting(false);
+
+    if (!res.success) {
+      setSubmitError(res.error.message);
+      return;
+    }
+
+    onOpenChange(false);
+    await onSubmitted(res.data.requestReference);
+  });
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle>Request Stay Extension</DialogTitle>
+          <DialogDescription>
+            Current stay ends on{" "}
+            <strong className="text-foreground">
+              {formatDateLabel(currentEndDate)}
+            </strong>
+            . Select a later end date for owner availability and tariff review.
+          </DialogDescription>
+        </DialogHeader>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <FormField
+            id="res-ren-date"
+            label="Requested New End Date"
+            required
+            error={form.formState.errors.requestedNewEndDate?.message}
+          >
+            <Input
+              id="res-ren-date"
+              type="date"
+              min={addDaysToIso(currentEndDate, 1)}
+              {...form.register("requestedNewEndDate")}
+            />
+          </FormField>
+
+          <div className="grid grid-cols-2 gap-3 rounded-[12px] border border-border bg-muted/30 p-3 text-xs">
+            <div>
+              <p className="text-muted-foreground">Additional Days</p>
+              <p className="mt-0.5 font-bold text-foreground">
+                {additionalDays > 0 ? `+${additionalDays} days` : "Select later date"}
+              </p>
+            </div>
+            <div>
+              <p className="text-muted-foreground">Estimated Extension Cost</p>
+              <p className="staynest-money mt-0.5 font-bold text-primary">
+                {estimatedCost !== undefined
+                  ? `${formatWholeMoney(estimatedCost)} (Est.)`
+                  : "Manual review"}
+              </p>
+            </div>
+            <p className="col-span-2 text-[11px] text-muted-foreground">
+              Illustrative estimate (30-day monthly pro-rata at{" "}
+              {formatWholeMoney(monthlyRent)}/mo). Submitting does not change dates or
+              create charges until approved by the Owner.
+            </p>
+          </div>
+
+          <FormField
+            id="res-ren-note"
+            label="Optional Note to Property Owner"
+            error={form.formState.errors.note?.message}
+          >
+            <Textarea
+              id="res-ren-note"
+              rows={3}
+              placeholder="e.g. Project assignment extended through early February."
+              {...form.register("note")}
+            />
+          </FormField>
+
+          {submitError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-[12px] border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+            >
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{submitError}</span>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={isSubmitting}>
+              {isSubmitting && <Loader2 className="h-4 w-4 animate-spin" />}
+              Submit Extension Request
             </Button>
           </DialogFooter>
         </form>

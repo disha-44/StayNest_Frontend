@@ -18,6 +18,7 @@ import type {
 
 export interface ResidentDemoAccountDto {
   userId: EntityId;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   displayName: string;
@@ -105,6 +106,7 @@ export interface OwnerCheckoutFinancialSummaryDto {
 export interface OwnerCheckoutSummaryItemDto {
   requestId: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   residentName: string;
@@ -189,6 +191,7 @@ export interface CancelOwnerCheckoutInput {
 export interface ResidentMoveOutRequestDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   propertyId: EntityId;
@@ -254,6 +257,7 @@ export interface OwnerCheckInChecklistStateDto {
 export interface OwnerOnboardingRecordDto {
   id: EntityId;
   onboardingReference: string;
+  orgId: EntityId;
   bookingId: EntityId;
   propertyId: EntityId;
   residentId?: EntityId;
@@ -301,6 +305,7 @@ export interface OwnerOnboardingStageSummaryDto {
 export interface OwnerOnboardingSummaryItemDto {
   onboardingId: EntityId;
   onboardingReference: string;
+  orgId: EntityId;
   bookingId: EntityId;
   bookingReference: string;
   propertyId: EntityId;
@@ -424,6 +429,7 @@ export type OwnerRenewalFilterStatus = "ALL" | ResidentRenewalStatus;
 export interface ResidentRenewalRequestDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   propertyId: EntityId;
@@ -470,6 +476,7 @@ export interface OwnerRenewalFinancialReviewDto {
 export interface OwnerRenewalRequestViewDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   residentName: string;
@@ -538,6 +545,7 @@ export interface ReviewOwnerRenewalInput {
 export interface OwnerResidentMoveOutRequestViewDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   residentName: string;
@@ -626,6 +634,7 @@ export type ResidentMealRequestType = "ENROLL" | "PAUSE" | "RESUME" | "CANCEL";
 export interface ResidentMealRequestDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   residentName: string;
@@ -651,6 +660,7 @@ export interface ResidentMealRequestDto {
 export interface OwnerResidentMealRequestViewDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   residentId: EntityId;
   residentReference: string;
   residentName: string;

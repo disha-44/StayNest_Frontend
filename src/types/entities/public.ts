@@ -38,6 +38,7 @@ export type AccommodationTypeCode = "LADIES" | "GENTS" | "CO_LIVING";
 
 export interface PublicFeaturedPropertyDto {
   id: EntityId;
+  orgId?: EntityId;
   slug: string;
   name: string;
   propertyTypeCode: string;

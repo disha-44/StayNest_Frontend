@@ -3,11 +3,23 @@ import type {
   DynamicMasterCategorySummaryDto,
   DynamicMasterOptionDto,
   MasterGroupType,
+  OrganizationBrandingDto,
+  OrganizationDto,
+  OrganizationStatus,
+  OrganizationSubscriptionMetaDto,
+  OrganizationSupportContactDto,
+  OrgMembershipDto,
   PropertySummaryDto,
 } from "@/types/entities";
 
 export { propertyService, masterService };
 export type {
+  OrganizationDto,
+  OrganizationStatus,
+  OrganizationBrandingDto,
+  OrganizationSupportContactDto,
+  OrganizationSubscriptionMetaDto,
+  OrgMembershipDto,
   PropertySummaryDto,
   DynamicMasterCategorySummaryDto,
   DynamicMasterOptionDto,

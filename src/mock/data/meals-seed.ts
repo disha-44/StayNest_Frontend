@@ -17,6 +17,7 @@ import type {
  */
 export const MOCK_PROPERTY_MEAL_CONFIGS: OwnerPropertyMealConfigDto[] = [
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_saltlake_01",
     mealsServiceEnabled: true,
     mealPolicyNote:
@@ -26,6 +27,7 @@ export const MOCK_PROPERTY_MEAL_CONFIGS: OwnerPropertyMealConfigDto[] = [
     isDemoMock: true,
   },
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_newtown_02",
     mealsServiceEnabled: true,
     mealPolicyNote:
@@ -34,9 +36,19 @@ export const MOCK_PROPERTY_MEAL_CONFIGS: OwnerPropertyMealConfigDto[] = [
     updatedBy: "Vikram Chatterjee (Owner)",
     isDemoMock: true,
   },
+  {
+    orgId: "org_metro_02",
+    propertyId: "prop_metro_01",
+    mealsServiceEnabled: false,
+    mealPolicyNote:
+      "Self-catered urban co-living suites with shared kitchenette and microwave lounge.",
+    updatedAtIso: "2026-12-01T08:00:00.000Z",
+    updatedBy: "Anirban Sen (Owner)",
+    isDemoMock: true,
+  },
 ];
 
-export const MOCK_OWNER_MEAL_SCHEDULES: OwnerMealScheduleEntryDto[] = [
+const RAW_SUNRISE_MEAL_SCHEDULES: Omit<OwnerMealScheduleEntryDto, "orgId">[] = [
   // Sunrise Residency (prop_saltlake_01) — Current week (Mon 2026-12-14 .. Sun 2026-12-20)
   {
     id: "msch_1001",
@@ -273,7 +285,13 @@ export const MOCK_OWNER_MEAL_SCHEDULES: OwnerMealScheduleEntryDto[] = [
   },
 ];
 
-export const MOCK_OWNER_MEAL_PLANS: OwnerMealPlanDto[] = [
+export const MOCK_OWNER_MEAL_SCHEDULES: OwnerMealScheduleEntryDto[] =
+  RAW_SUNRISE_MEAL_SCHEDULES.map((entry) => ({
+    ...entry,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_MEAL_PLANS: Omit<OwnerMealPlanDto, "orgId">[] = [
   // Sunrise Residency plans
   {
     id: "mplan_1001",
@@ -384,7 +402,16 @@ export const MOCK_OWNER_MEAL_PLANS: OwnerMealPlanDto[] = [
   },
 ];
 
-export const MOCK_OWNER_MEAL_SUBSCRIPTIONS: OwnerMealSubscriptionDto[] = [
+export const MOCK_OWNER_MEAL_PLANS: OwnerMealPlanDto[] =
+  RAW_SUNRISE_MEAL_PLANS.map((plan) => ({
+    ...plan,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_MEAL_SUBSCRIPTIONS: Omit<
+  OwnerMealSubscriptionDto,
+  "orgId"
+>[] = [
   {
     id: "msub_1001",
     subscriptionReference: "MSUB-2026-0001",
@@ -579,7 +606,13 @@ export const MOCK_OWNER_MEAL_SUBSCRIPTIONS: OwnerMealSubscriptionDto[] = [
   },
 ];
 
-export const MOCK_OWNER_MEAL_ATTENDANCE: OwnerMealAttendanceDto[] = [
+export const MOCK_OWNER_MEAL_SUBSCRIPTIONS: OwnerMealSubscriptionDto[] =
+  RAW_SUNRISE_MEAL_SUBSCRIPTIONS.map((sub) => ({
+    ...sub,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_MEAL_ATTENDANCE: Omit<OwnerMealAttendanceDto, "orgId">[] = [
   // Notice: Only explicitly logged dining hall entries exist here. Active subscriptions alone never auto-create attendance.
   {
     id: "matt_1001",
@@ -634,3 +667,9 @@ export const MOCK_OWNER_MEAL_ATTENDANCE: OwnerMealAttendanceDto[] = [
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_MEAL_ATTENDANCE: OwnerMealAttendanceDto[] =
+  RAW_SUNRISE_MEAL_ATTENDANCE.map((att) => ({
+    ...att,
+    orgId: "org_sunrise_01",
+  }));

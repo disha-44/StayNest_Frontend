@@ -8,7 +8,7 @@ import type {
  * for Owner/Admin ERP operations (Sunrise Residency & Lakeside Co-Living).
  * Item stock balances reconcile mathematically with `MOCK_OWNER_INVENTORY_TRANSACTIONS`.
  */
-export const MOCK_OWNER_INVENTORY_ITEMS: OwnerInventoryItemDto[] = [
+const RAW_SUNRISE_INVENTORY_ITEMS: Omit<OwnerInventoryItemDto, "orgId">[] = [
   {
     id: "inv_1001",
     sku: "INV-SLK-001",
@@ -236,7 +236,16 @@ export const MOCK_OWNER_INVENTORY_ITEMS: OwnerInventoryItemDto[] = [
   },
 ];
 
-export const MOCK_OWNER_INVENTORY_TRANSACTIONS: OwnerInventoryTransactionDto[] = [
+export const MOCK_OWNER_INVENTORY_ITEMS: OwnerInventoryItemDto[] =
+  RAW_SUNRISE_INVENTORY_ITEMS.map((item) => ({
+    ...item,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_INVENTORY_TRANSACTIONS: Omit<
+  OwnerInventoryTransactionDto,
+  "orgId"
+>[] = [
   {
     id: "tx_inv_1001",
     transactionRef: "MOV-2026-1001",
@@ -640,3 +649,9 @@ export const MOCK_OWNER_INVENTORY_TRANSACTIONS: OwnerInventoryTransactionDto[] =
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_INVENTORY_TRANSACTIONS: OwnerInventoryTransactionDto[] =
+  RAW_SUNRISE_INVENTORY_TRANSACTIONS.map((tx) => ({
+    ...tx,
+    orgId: "org_sunrise_01",
+  }));

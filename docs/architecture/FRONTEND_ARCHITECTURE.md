@@ -60,10 +60,12 @@ Each experience has its own route group, layout shell, and navigation structure 
 | Resident Portal | `(resident)` | `/portal` | `PortalShell` (`RESIDENT_NAV_ITEMS`) |
 | Staff Portal | `(staff)` | `/staff` | `PortalShell` (`STAFF_NAV_ITEMS`) |
 
-### Multi-Property & Permission Readiness
-- `PortalShell` supports a **Property Switcher** in the topbar (`selectedPropertyId` / `onPropertyChange`) for operators managing multiple properties (`Sunrise Residency`, `Lakeside Co-Living`).
+### Multi-Property, Multi-Organization Foundation & Permission Readiness
+- **Organization Hierarchy (Phase A/B):** `OrganizationDto` and `OrgMembershipDto` establish platform-level organization definitions (`org_sunrise_01` Sunrise Living Hospitality, `org_metro_02` Metro Nest Co-Living) with `ALL_ORG_PROPERTIES` vs `ASSIGNED_PROPERTIES` membership scopes and session-backed `orgId` context.
+- **Centralized Tenant Context & Demo Auth Switching (`src/mock/repositories/tenant-context.ts`, `MockAuthSessionRepository`):** `resolveCallerContext()` derives the active caller (`userId`, `orgId`, `membershipId`, `role`, `permissions`, `propertyScopeMode`, `assignedPropertyIds`, `residentId`, `isPlatformSuperAdmin`) strictly from `runtimeActiveSessionState` (`staynest_demo_active_session_v2`), validating active organization and membership status without trusting client-supplied `orgId` parameters. `/login` and `PortalShell` support switching seeded demo accounts and clearing sessions (`clearDemoSession`), while operational HR records (`MOCK_OWNER_STAFF`) remain separate from authentication memberships (`OrgMembershipDto`).
+- **Property Switcher Scoping:** `PortalShell` displays only properties permitted by `resolveCallerContext()` (`MockPropertyRepository.listProperties`), scoping `selectedPropertyId` storage keys by `${orgId}_${userId}`.
 - Navigation items in `src/lib/config/navigation.ts` declare optional `requiredPermission` codes (`room.publish`, `booking.create`, `invoice.issue`, `stock.issue`, `report.export`, `staff.manage`, etc.) and are filtered via `filterNavByPermissions()`.
-- UI filtering improves ergonomics only; authoritative RBAC enforcement will live in server Route Handlers and Services in later phases.
+- **Security Boundary Note:** Mock checks in `tenant-context.ts` are frontend simulation guards only and are NOT a substitute for production backend authentication, server-side RBAC, or database Row-Level Security (PostgreSQL RLS). Full repository-by-repository enforcement remains scheduled for Phase C.
 
 ---
 

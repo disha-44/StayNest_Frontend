@@ -1,3 +1,4 @@
+import type { EntityId } from "@/types/common";
 import { siteSeoConfig } from "@/lib/config/seo";
 import { MOCK_HOMEPAGE_CONTENT } from "@/mock/data/public/homepage-content";
 import { MOCK_FEATURED_PROPERTIES } from "@/mock/data/public/featured-properties";
@@ -248,28 +249,67 @@ function buildPropertySnapshotFromSeed(propertyId: string): CmsPropertySnapshotD
   };
 }
 
-export const MOCK_CMS_HOMEPAGE_RECORD: CmsHomepageContentRecordDto = {
-  publicationStatus: "PUBLISHED",
-  hasUnpublishedDraftChanges: false,
-  draft: structuredClone(MOCK_HOMEPAGE_CONTENT),
-  published: structuredClone(MOCK_HOMEPAGE_CONTENT),
-  seoDraft: {
-    metaTitle: siteSeoConfig.defaultTitle,
-    metaDescription: siteSeoConfig.defaultDescription,
-    ogImageSrc: siteSeoConfig.defaultOgImage,
+const metroHomepageContent = (() => {
+  const base = structuredClone(MOCK_HOMEPAGE_CONTENT);
+  base.hero.headline = "Metro Nest Co-Living in Bengaluru";
+  base.hero.subheadline =
+    "Thoughtfully managed urban twin and studio residences designed for hybrid professionals.";
+  return base;
+})();
+
+export const MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG: Record<
+  EntityId,
+  CmsHomepageContentRecordDto
+> = {
+  org_sunrise_01: {
+    orgId: "org_sunrise_01",
+    publicationStatus: "PUBLISHED",
+    hasUnpublishedDraftChanges: false,
+    draft: structuredClone(MOCK_HOMEPAGE_CONTENT),
+    published: structuredClone(MOCK_HOMEPAGE_CONTENT),
+    seoDraft: {
+      metaTitle: siteSeoConfig.defaultTitle,
+      metaDescription: siteSeoConfig.defaultDescription,
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    seoPublished: {
+      metaTitle: siteSeoConfig.defaultTitle,
+      metaDescription: siteSeoConfig.defaultDescription,
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    lastSavedAtIso: SEED_TIMESTAMP,
+    lastPublishedAtIso: SEED_TIMESTAMP,
+    updatedBy: SEED_ACTOR,
   },
-  seoPublished: {
-    metaTitle: siteSeoConfig.defaultTitle,
-    metaDescription: siteSeoConfig.defaultDescription,
-    ogImageSrc: siteSeoConfig.defaultOgImage,
+  org_metro_02: {
+    orgId: "org_metro_02",
+    publicationStatus: "DRAFT",
+    hasUnpublishedDraftChanges: true,
+    draft: structuredClone(metroHomepageContent),
+    published: structuredClone(metroHomepageContent),
+    seoDraft: {
+      metaTitle: "Metro Nest Co-Living | Urban Managed Residences",
+      metaDescription:
+        "Independent co-living residence storefront managed by Metro Nest Hospitality.",
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    seoPublished: {
+      metaTitle: "Metro Nest Co-Living | Urban Managed Residences",
+      metaDescription:
+        "Independent co-living residence storefront managed by Metro Nest Hospitality.",
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    lastSavedAtIso: SEED_TIMESTAMP,
+    updatedBy: "Anirban Sen (Owner · Demo)",
   },
-  lastSavedAtIso: SEED_TIMESTAMP,
-  lastPublishedAtIso: SEED_TIMESTAMP,
-  updatedBy: SEED_ACTOR,
 };
+
+export const MOCK_CMS_HOMEPAGE_RECORD: CmsHomepageContentRecordDto =
+  MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG.org_sunrise_01;
 
 export const MOCK_CMS_PROPERTY_RECORDS: CmsPropertyContentRecordDto[] = [
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_saltlake_01",
     propertyCode: "SN-SLK-01",
     slug: "sunrise-residency-salt-lake",
@@ -282,6 +322,7 @@ export const MOCK_CMS_PROPERTY_RECORDS: CmsPropertyContentRecordDto[] = [
     updatedBy: SEED_ACTOR,
   },
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_newtown_02",
     propertyCode: "SN-NWT-02",
     slug: "lakeside-coliving-new-town",
@@ -298,6 +339,7 @@ export const MOCK_CMS_PROPERTY_RECORDS: CmsPropertyContentRecordDto[] = [
 export const MOCK_CMS_AUDIT_LOG: CmsAuditEntryDto[] = [
   {
     id: "cms_aud_seed_01",
+    orgId: "org_sunrise_01",
     propertyId: "prop_saltlake_01",
     scope: "PUBLICATION",
     action: "PUBLISH",
@@ -308,6 +350,7 @@ export const MOCK_CMS_AUDIT_LOG: CmsAuditEntryDto[] = [
   },
   {
     id: "cms_aud_seed_02",
+    orgId: "org_sunrise_01",
     propertyId: "prop_newtown_02",
     scope: "PUBLICATION",
     action: "PUBLISH",

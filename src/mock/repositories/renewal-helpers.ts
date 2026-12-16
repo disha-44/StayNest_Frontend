@@ -394,6 +394,7 @@ export function buildOwnerRenewalViewDto(
   return {
     id: req.id,
     requestReference: req.requestReference,
+    orgId: req.orgId,
     residentId: req.residentId,
     residentReference: req.residentReference,
     residentName: resident?.fullName ?? req.residentReference,

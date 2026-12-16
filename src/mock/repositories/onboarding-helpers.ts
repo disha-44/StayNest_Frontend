@@ -83,6 +83,7 @@ export function createDefaultOnboardingRecord(
   return {
     id: `onb_${booking.id}`,
     onboardingReference: refNum,
+    orgId: booking.orgId,
     bookingId: booking.id,
     propertyId: booking.propertyId,
     residentId: linkedResident?.id,
@@ -578,6 +579,7 @@ export function buildOnboardingSummaryItem(
   return {
     onboardingId: rec.id,
     onboardingReference: rec.onboardingReference,
+    orgId: rec.orgId,
     bookingId: booking.id,
     bookingReference: booking.bookingReference,
     propertyId: booking.propertyId,

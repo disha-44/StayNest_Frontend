@@ -1,9 +1,13 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 import { Building2, MapPin } from "lucide-react";
+import { ErrorState } from "@/components/feedback/error-state";
+import { CardSkeleton } from "@/components/feedback/skeleton";
 import { PortalShell } from "@/components/layout/portal-shell";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { Button } from "@/components/ui/button";
 import { RESIDENT_NAV_ITEMS } from "@/lib/config/navigation";
 import { formatWholeMoney } from "@/lib/utils/format";
 import {
@@ -13,7 +17,8 @@ import {
 import type { WorkspaceNotificationDto } from "@/types/entities";
 
 function ResidentLayoutShell({ children }: { children: React.ReactNode }) {
-  const { session, dashboard } = useResidentPortal();
+  const { session, dashboard, isLoading, errorMessage, refreshResidentContext } =
+    useResidentPortal();
 
   const headerSubtitle = React.useMemo(() => {
     if (!dashboard) return "Resident Self-Service Portal";
@@ -104,7 +109,29 @@ function ResidentLayoutShell({ children }: { children: React.ReactNode }) {
       sidebarSummary={sidebarSummary}
       footerNote="Resident Session · Demo Mode"
     >
-      {children}
+      {isLoading && !session && !errorMessage ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          <CardSkeleton />
+          <CardSkeleton />
+        </div>
+      ) : !session || errorMessage ? (
+        <div className="space-y-4">
+          <ErrorState
+            message={
+              errorMessage ??
+              "Active resident demo session is required. Sign in via /login to continue."
+            }
+            onRetry={() => void refreshResidentContext()}
+          />
+          <div>
+            <Button asChild>
+              <Link href="/login">Sign in with Demo Account</Link>
+            </Button>
+          </div>
+        </div>
+      ) : (
+        children
+      )}
     </PortalShell>
   );
 }

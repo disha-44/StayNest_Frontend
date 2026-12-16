@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { loginFormSchema, type LoginFormValues } from "@/lib/validations/common";
-import { authService, type ResidentDemoAccountDto } from "@/modules/auth";
+import { authService, type DemoSessionAccountDto } from "@/modules/auth";
 
 const PORTAL_ROUTES: Record<LoginFormValues["portal"], string> = {
   owner: "/admin",
@@ -75,25 +75,44 @@ function LoginFormContent() {
     [searchParams],
   );
 
-  const [residentAccounts, setResidentAccounts] = React.useState<
-    ResidentDemoAccountDto[]
-  >([]);
+  const [demoAccounts, setDemoAccounts] = React.useState<DemoSessionAccountDto[]>([]);
+  const [selectedOwnerAccountId, setSelectedOwnerAccountId] = React.useState<string>(
+    "mem_sunrise_owner_01",
+  );
   const [selectedResidentId, setSelectedResidentId] = React.useState<string>("res_1001");
+  const [selectedStaffAccountId, setSelectedStaffAccountId] = React.useState<string>(
+    "mem_sunrise_staff_01",
+  );
 
   React.useEffect(() => {
     let active = true;
-    void authService.listDemoResidentAccounts().then((res) => {
-      if (active && res.success) {
-        setResidentAccounts(res.data);
-        if (res.data[0]) {
-          setSelectedResidentId(res.data[0].residentId);
-        }
-      }
+    void authService.listDemoAccounts().then((res) => {
+      if (!active || !res.success) return;
+      setDemoAccounts(res.data);
+      const firstOwner = res.data.find((a) => a.portalTarget === "owner");
+      const firstResident = res.data.find((a) => a.portalTarget === "resident");
+      const firstStaff = res.data.find((a) => a.portalTarget === "staff");
+      if (firstOwner) setSelectedOwnerAccountId(firstOwner.accountId);
+      if (firstResident?.residentId) setSelectedResidentId(firstResident.residentId);
+      if (firstStaff) setSelectedStaffAccountId(firstStaff.accountId);
     });
     return () => {
       active = false;
     };
   }, []);
+
+  const ownerAccounts = React.useMemo(
+    () => demoAccounts.filter((a) => a.portalTarget === "owner"),
+    [demoAccounts],
+  );
+  const residentAccounts = React.useMemo(
+    () => demoAccounts.filter((a) => a.portalTarget === "resident"),
+    [demoAccounts],
+  );
+  const staffAccounts = React.useMemo(
+    () => demoAccounts.filter((a) => a.portalTarget === "staff"),
+    [demoAccounts],
+  );
 
   const {
     register,
@@ -113,6 +132,36 @@ function LoginFormContent() {
 
   const watchedPortal = useWatch({ control, name: "portal" });
 
+  React.useEffect(() => {
+    if (watchedPortal === "owner") {
+      const matched = ownerAccounts.find((a) => a.accountId === selectedOwnerAccountId);
+      if (matched) setValue("identifier", matched.email, { shouldValidate: true });
+    } else if (watchedPortal === "resident") {
+      const matched = residentAccounts.find((a) => a.residentId === selectedResidentId);
+      if (matched) setValue("identifier", matched.email, { shouldValidate: true });
+    } else if (watchedPortal === "staff") {
+      const matched = staffAccounts.find((a) => a.accountId === selectedStaffAccountId);
+      if (matched) setValue("identifier", matched.email, { shouldValidate: true });
+    }
+  }, [
+    watchedPortal,
+    ownerAccounts,
+    residentAccounts,
+    staffAccounts,
+    selectedOwnerAccountId,
+    selectedResidentId,
+    selectedStaffAccountId,
+    setValue,
+  ]);
+
+  const handleOwnerSelect = (accountId: string) => {
+    setSelectedOwnerAccountId(accountId);
+    const matched = ownerAccounts.find((a) => a.accountId === accountId);
+    if (matched) {
+      setValue("identifier", matched.email, { shouldValidate: true });
+    }
+  };
+
   const handleResidentSelect = (resId: string) => {
     setSelectedResidentId(resId);
     const matched = residentAccounts.find((a) => a.residentId === resId);
@@ -121,17 +170,41 @@ function LoginFormContent() {
     }
   };
 
+  const handleStaffSelect = (accountId: string) => {
+    setSelectedStaffAccountId(accountId);
+    const matched = staffAccounts.find((a) => a.accountId === accountId);
+    if (matched) {
+      setValue("identifier", matched.email, { shouldValidate: true });
+    }
+  };
+
   const onSubmit = async (values: LoginFormValues) => {
     await new Promise((resolve) => setTimeout(resolve, 250));
-    if (values.portal === "resident" && selectedResidentId) {
-      await authService.switchDemoResidentSession(selectedResidentId);
+    const targetAccountId =
+      values.portal === "owner"
+        ? selectedOwnerAccountId
+        : values.portal === "resident"
+          ? selectedResidentId
+          : selectedStaffAccountId;
+
+    const switchRes = await authService.switchDemoAccount(targetAccountId);
+    if (!switchRes.success) {
+      notify({
+        title: "Unable to sign in",
+        description: switchRes.error.message,
+        variant: "error",
+      });
+      return;
     }
+
     const destination = safeNext ?? PORTAL_ROUTES[values.portal];
     notify({
-      title: safeNext ? "Demo session active" : `Entering ${values.portal} portal`,
+      title: safeNext
+        ? "Demo session active"
+        : `Entering ${values.portal} portal`,
       description: safeNext
-        ? "Returning to your requested page (Demo mock session active, no backend auth connected)."
-        : "Demo mock session active (no backend auth connected).",
+        ? `Signed in as ${switchRes.data.displayName} · Returning to your requested page (Demo mode).`
+        : `Signed in as ${switchRes.data.displayName}${switchRes.data.orgName ? ` (${switchRes.data.orgName})` : ""} · Demo mock session active.`,
       variant: "success",
     });
     router.push(destination);
@@ -193,6 +266,27 @@ function LoginFormContent() {
             />
           </FormField>
 
+          {watchedPortal === "owner" && ownerAccounts.length > 0 && (
+            <FormField
+              id="demo-owner-account"
+              label="Demo organization account"
+              hint="Switches active organization membership, role, and permitted property scope."
+            >
+              <Select value={selectedOwnerAccountId} onValueChange={handleOwnerSelect}>
+                <SelectTrigger id="demo-owner-account">
+                  <SelectValue placeholder="Choose demo organization account" />
+                </SelectTrigger>
+                <SelectContent>
+                  {ownerAccounts.map((acc) => (
+                    <SelectItem key={acc.accountId} value={acc.accountId}>
+                      {acc.displayName} · {acc.orgName} ({acc.roleLabel} · {acc.propertySummary})
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </FormField>
+          )}
+
           {watchedPortal === "resident" && residentAccounts.length > 0 && (
             <FormField
               id="demo-resident-account"
@@ -205,8 +299,29 @@ function LoginFormContent() {
                 </SelectTrigger>
                 <SelectContent>
                   {residentAccounts.map((acc) => (
-                    <SelectItem key={acc.residentId} value={acc.residentId}>
-                      {acc.displayName} · {acc.propertyName} ({acc.roomSummary})
+                    <SelectItem key={acc.accountId} value={acc.residentId ?? acc.accountId}>
+                      {acc.displayName} · {acc.propertySummary}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </FormField>
+          )}
+
+          {watchedPortal === "staff" && staffAccounts.length > 0 && (
+            <FormField
+              id="demo-staff-account"
+              label="Demo staff account"
+              hint="Selects an operational staff membership bound to its assigned property."
+            >
+              <Select value={selectedStaffAccountId} onValueChange={handleStaffSelect}>
+                <SelectTrigger id="demo-staff-account">
+                  <SelectValue placeholder="Choose demo staff account" />
+                </SelectTrigger>
+                <SelectContent>
+                  {staffAccounts.map((acc) => (
+                    <SelectItem key={acc.accountId} value={acc.accountId}>
+                      {acc.displayName} · {acc.orgName} ({acc.roleLabel})
                     </SelectItem>
                   ))}
                 </SelectContent>

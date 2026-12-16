@@ -3,14 +3,23 @@ import { createApiErrorDetail } from "@/lib/api/errors";
 import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { isValidCalendarIsoDate } from "@/lib/validations/public-search";
 import { getAllowedStaffTransitions } from "@/lib/validations/staff";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   hydrateRuntimeStore,
   persistRuntimeStaff,
-  runtimeMasters,
   runtimeStaff,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IStaffRepository } from "@/mock/repositories/interfaces";
+import {
+  executeWithStoreRollback,
+  listOrgScopedMasters,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  assertPropertyAccess,
+  assertSameOrg,
+  requireOwnerOrStaffAccess,
+} from "@/mock/repositories/tenant-context";
 import type { ApiResponse } from "@/types/api";
 import type {
   DynamicMasterOptionDto,
@@ -23,7 +32,7 @@ import type {
   TransitionStaffStatusInput,
 } from "@/types/entities";
 
-const processedStaffMutations = new Map<string, OwnerStaffMemberDto>();
+const staffMutationsCache = new TenantIdempotencyCache<OwnerStaffMemberDto>();
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -45,14 +54,13 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveStaffRoleMasters(): DynamicMasterOptionDto[] {
-  return runtimeMasters.filter((m) => m.group === "STAFF_ROLE" && m.isActive).sort(
-    (a, b) => a.sortOrder - b.sortOrder,
-  );
+function getActiveStaffRoleMasters(orgId: string): DynamicMasterOptionDto[] {
+  return listOrgScopedMasters(orgId, "STAFF_ROLE", true);
 }
 
-function generateStaffReference(propertyId: string): string {
-  const existingNums = runtimeStaff
+function generateStaffReference(orgId: string, propertyId: string): string {
+  const orgStaff = runtimeStaff.filter((s) => s.orgId === orgId);
+  const existingNums = orgStaff
     .map((s) => {
       const match = s.staffReference.match(/STF-\d{4}-(\d+)/);
       return match ? Number(match[1]) : 1000;
@@ -61,7 +69,7 @@ function generateStaffReference(propertyId: string): string {
 
   let candidate = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1006;
   if (propertyId === "prop_saltlake_01" && candidate > 1999) {
-    const slkNums = runtimeStaff
+    const slkNums = orgStaff
       .filter((s) => s.propertyId === "prop_saltlake_01")
       .map((s) => {
         const match = s.staffReference.match(/STF-\d{4}-(\d+)/);
@@ -84,8 +92,21 @@ export class MockStaffRepository implements IStaffRepository {
     params: OwnerStaffQueryParams,
   ): Promise<ApiResponse<OwnerStaffListResultDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId: params.propertyId,
+      requiredPermission: "staff.manage",
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
+    const { caller, property } = auth.data;
     if (!property) {
       return {
         success: false,
@@ -97,7 +118,7 @@ export class MockStaffRepository implements IStaffRepository {
     }
 
     const scopedStaff = runtimeStaff.filter(
-      (s) => s.propertyId === params.propertyId,
+      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
     );
 
     const summary = {
@@ -155,11 +176,12 @@ export class MockStaffRepository implements IStaffRepository {
       data: cloneData({
         items: paginated,
         summary,
-        roleOptions: getActiveStaffRoleMasters(),
+        roleOptions: getActiveStaffRoleMasters(caller.orgId),
       }),
       meta: {
         source: "mock",
         timestamp: new Date().toISOString(),
+        orgId: caller.orgId,
         propertyId: property.id,
         pagination: {
           page: currentPage,
@@ -179,9 +201,23 @@ export class MockStaffRepository implements IStaffRepository {
     staffId: string,
   ): Promise<ApiResponse<OwnerStaffMemberDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "staff.manage",
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
 
+    const { caller } = auth.data;
     const member = runtimeStaff.find(
-      (s) => s.id === staffId && s.propertyId === propertyId,
+      (s) => s.id === staffId && s.propertyId === propertyId && s.orgId === caller.orgId,
     );
     if (!member) {
       return {
@@ -193,17 +229,51 @@ export class MockStaffRepository implements IStaffRepository {
       };
     }
 
-    return buildSuccess(member, { propertyId });
+    return buildSuccess(member, { orgId: caller.orgId, propertyId });
   }
 
   async saveOwnerStaff(
     input: SaveOwnerStaffInput,
   ): Promise<ApiResponse<OwnerStaffMemberDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      requiredPermission: "staff.manage",
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
 
-    if (input.idempotencyKey && processedStaffMutations.has(input.idempotencyKey)) {
-      const cached = processedStaffMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const { caller } = auth.data;
+    const propCheck = assertPropertyAccess(caller, input.propertyId);
+    if (!propCheck.ok && propCheck.status === 403) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: propCheck.message,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
+    const property = propCheck.ok ? propCheck.data : undefined;
+
+    const opName = input.id ? "saveOwnerStaff:edit" : "saveOwnerStaff:create";
+    const cached = staffMutationsCache.get(
+      caller,
+      opName,
+      input.propertyId,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
+        idempotentReplay: true,
+      });
     }
 
     if (input.simulateFailure) {
@@ -225,12 +295,11 @@ export class MockStaffRepository implements IStaffRepository {
     const joiningDate = input.joiningDate.trim();
     const responsibilities = input.responsibilities?.trim() || undefined;
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
     if (!property) {
       fieldErrors.propertyId = ["Assigned property is invalid or does not exist."];
     }
 
-    const roleMasters = getActiveStaffRoleMasters();
+    const roleMasters = getActiveStaffRoleMasters(caller.orgId);
     const matchedRole = roleMasters.find((r) => r.code === input.roleCode);
     if (!matchedRole) {
       fieldErrors.roleCode = ["Select a valid configured staff role."];
@@ -265,9 +334,55 @@ export class MockStaffRepository implements IStaffRepository {
       };
     }
 
-    // Duplicate mobile number prevention (excluding current staff record on Edit)
+    // Verify record ownership BEFORE tenant-scoped duplicate checks when editing
+    if (input.id) {
+      const existing = runtimeStaff.find((s) => s.id === input.id);
+      if (!existing) {
+        return {
+          success: false,
+          error: createApiErrorDetail(404, {
+            message: `Staff member "${input.id}" was not found.`,
+          }),
+          requestId: generateRequestId("STF"),
+        };
+      }
+
+      const orgCheck = assertSameOrg(caller, existing.orgId, "staff member");
+      if (!orgCheck.ok) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: orgCheck.message,
+          }),
+          requestId: generateRequestId("STF"),
+        };
+      }
+
+      const existingPropCheck = assertPropertyAccess(caller, existing.propertyId);
+      if (!existingPropCheck.ok) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: existingPropCheck.message,
+          }),
+          requestId: generateRequestId("STF"),
+        };
+      }
+
+      if (existing.propertyId !== property.id) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "Staff record does not belong to the selected property.",
+          }),
+          requestId: generateRequestId("STF"),
+        };
+      }
+    }
+
+    // Tenant-scoped duplicate mobile number prevention (never checks or leaks foreign orgs)
     const duplicatePhone = runtimeStaff.find(
-      (s) => s.phone === phone && s.id !== input.id,
+      (s) => s.orgId === caller.orgId && s.phone === phone && s.id !== input.id,
     );
     if (duplicatePhone) {
       return {
@@ -284,10 +399,13 @@ export class MockStaffRepository implements IStaffRepository {
       };
     }
 
-    const nowIso = new Date().toISOString();
-
     if (input.id) {
-      const existing = runtimeStaff.find((s) => s.id === input.id);
+      const existing = runtimeStaff.find(
+        (s) =>
+          s.id === input.id &&
+          s.orgId === caller.orgId &&
+          s.propertyId === property.id,
+      );
       if (!existing) {
         return {
           success: false,
@@ -314,79 +432,152 @@ export class MockStaffRepository implements IStaffRepository {
         };
       }
 
-      existing.propertyId = property.id;
-      existing.propertyName = property.name;
-      existing.propertyCode = property.code;
-      existing.fullName = fullName;
-      existing.phone = phone;
-      existing.email = email;
-      existing.roleCode = matchedRole.code as OwnerStaffRoleCode;
-      existing.roleLabel = matchedRole.label;
-      existing.jobTitle = jobTitle;
-      existing.responsibilities = responsibilities;
-      existing.joiningDate = joiningDate;
-      existing.employmentStatus = requestedStatus;
-      existing.updatedAtIso = nowIso;
-      existing.activityLog.push({
-        id: `stf_act_${Date.now().toString(36)}_${existing.activityLog.length + 1}`,
-        timestampIso: nowIso,
-        actorLabel: "Vikram Chatterjee (Owner)",
-        action:
-          requestedStatus !== previousStatus
-            ? `Staff profile updated & status changed to ${requestedStatus}`
-            : "Staff profile updated",
-        fromStatus:
-          requestedStatus !== previousStatus ? previousStatus : undefined,
-        toStatus:
-          requestedStatus !== previousStatus ? requestedStatus : undefined,
-      });
+      try {
+        const saved = executeWithStoreRollback(
+          [snapshotArrayStore(runtimeStaff)],
+          () => {
+            const nowIso = new Date().toISOString();
+            existing.propertyId = property.id;
+            existing.propertyName = property.name;
+            existing.propertyCode = property.code;
+            existing.fullName = fullName;
+            existing.phone = phone;
+            existing.email = email;
+            existing.roleCode = matchedRole.code as OwnerStaffRoleCode;
+            existing.roleLabel = matchedRole.label;
+            existing.jobTitle = jobTitle;
+            existing.responsibilities = responsibilities;
+            existing.joiningDate = joiningDate;
+            existing.employmentStatus = requestedStatus;
+            existing.updatedAtIso = nowIso;
+            existing.activityLog.push({
+              id: `stf_act_${Date.now().toString(36)}_${existing.activityLog.length + 1}`,
+              timestampIso: nowIso,
+              actorLabel: caller.actorLabel,
+              action:
+                requestedStatus !== previousStatus
+                  ? `Staff profile updated & status changed to ${requestedStatus}`
+                  : "Staff profile updated",
+              fromStatus:
+                requestedStatus !== previousStatus ? previousStatus : undefined,
+              toStatus:
+                requestedStatus !== previousStatus ? requestedStatus : undefined,
+            });
+            persistRuntimeStaff();
+            return cloneData(existing);
+          },
+        );
 
-      if (input.idempotencyKey) {
-        processedStaffMutations.set(input.idempotencyKey, cloneData(existing));
+        staffMutationsCache.set(
+          caller,
+          opName,
+          property.id,
+          input.idempotencyKey,
+          saved,
+        );
+        return buildSuccess(saved, {
+          orgId: caller.orgId,
+          propertyId: property.id,
+        });
+      } catch {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Unable to persist staff update; changes were rolled back cleanly.",
+          }),
+          requestId: generateRequestId("STF"),
+        };
       }
-      persistRuntimeStaff();
-      return buildSuccess(existing, { propertyId: property.id });
     }
 
-    const initialStatus: OwnerStaffStatus = input.employmentStatus ?? "ACTIVE";
-    const created: OwnerStaffMemberDto = {
-      id: `stf_${Date.now().toString(36)}_${runtimeStaff.length + 1}`,
-      staffReference: generateStaffReference(property.id),
-      propertyId: property.id,
-      propertyName: property.name,
-      propertyCode: property.code,
-      fullName,
-      phone,
-      email,
-      roleCode: matchedRole.code as OwnerStaffRoleCode,
-      roleLabel: matchedRole.label,
-      jobTitle,
-      responsibilities,
-      joiningDate,
-      employmentStatus: initialStatus,
-      activityLog: [],
-      createdAtIso: nowIso,
-      updatedAtIso: nowIso,
-      isDemoMock: true,
-    };
+    try {
+      const saved = executeWithStoreRollback(
+        [snapshotArrayStore(runtimeStaff)],
+        () => {
+          const nowIso = new Date().toISOString();
+          const initialStatus: OwnerStaffStatus = input.employmentStatus ?? "ACTIVE";
+          const created: OwnerStaffMemberDto = {
+            id: `stf_${Date.now().toString(36)}_${runtimeStaff.length + 1}`,
+            staffReference: generateStaffReference(caller.orgId, property.id),
+            orgId: caller.orgId,
+            propertyId: property.id,
+            propertyName: property.name,
+            propertyCode: property.code,
+            fullName,
+            phone,
+            email,
+            roleCode: matchedRole.code as OwnerStaffRoleCode,
+            roleLabel: matchedRole.label,
+            jobTitle,
+            responsibilities,
+            joiningDate,
+            employmentStatus: initialStatus,
+            activityLog: [],
+            createdAtIso: nowIso,
+            updatedAtIso: nowIso,
+            isDemoMock: true,
+          };
 
-    runtimeStaff.unshift(created);
-    if (input.idempotencyKey) {
-      processedStaffMutations.set(input.idempotencyKey, cloneData(created));
+          runtimeStaff.unshift(created);
+          persistRuntimeStaff();
+          return cloneData(created);
+        },
+      );
+
+      staffMutationsCache.set(
+        caller,
+        opName,
+        property.id,
+        input.idempotencyKey,
+        saved,
+      );
+      return buildSuccess(saved, {
+        orgId: caller.orgId,
+        propertyId: property.id,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist new staff record; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("STF"),
+      };
     }
-    persistRuntimeStaff();
-
-    return buildSuccess(created, { propertyId: property.id });
   }
 
   async transitionStaffStatus(
     input: TransitionStaffStatusInput,
   ): Promise<ApiResponse<OwnerStaffMemberDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "staff.manage",
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
 
-    if (input.idempotencyKey && processedStaffMutations.has(input.idempotencyKey)) {
-      const cached = processedStaffMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const { caller } = auth.data;
+    const cached = staffMutationsCache.get(
+      caller,
+      "transitionStaffStatus",
+      input.propertyId,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
+        idempotentReplay: true,
+      });
     }
 
     const staff = runtimeStaff.find(
@@ -397,6 +588,17 @@ export class MockStaffRepository implements IStaffRepository {
         success: false,
         error: createApiErrorDetail(404, {
           message: `Staff member "${input.staffId}" was not found for this property.`,
+        }),
+        requestId: generateRequestId("STF"),
+      };
+    }
+
+    const orgCheck = assertSameOrg(caller, staff.orgId, "staff member");
+    if (!orgCheck.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: orgCheck.message,
         }),
         requestId: generateRequestId("STF"),
       };
@@ -414,7 +616,6 @@ export class MockStaffRepository implements IStaffRepository {
       };
     }
 
-    const nowIso = new Date().toISOString();
     const actionLabels: Record<OwnerStaffStatus, string> = {
       ACTIVE:
         currentStatus === "ON_LEAVE"
@@ -424,23 +625,47 @@ export class MockStaffRepository implements IStaffRepository {
       INACTIVE: "Marked Inactive",
     };
 
-    staff.employmentStatus = input.targetStatus;
-    staff.updatedAtIso = nowIso;
-    staff.activityLog.push({
-      id: `stf_act_${Date.now().toString(36)}_${staff.activityLog.length + 1}`,
-      timestampIso: nowIso,
-      actorLabel: "Vikram Chatterjee (Owner)",
-      action: actionLabels[input.targetStatus],
-      fromStatus: currentStatus,
-      toStatus: input.targetStatus,
-      note: input.note?.trim() || undefined,
-    });
+    try {
+      const saved = executeWithStoreRollback(
+        [snapshotArrayStore(runtimeStaff)],
+        () => {
+          const nowIso = new Date().toISOString();
+          staff.employmentStatus = input.targetStatus;
+          staff.updatedAtIso = nowIso;
+          staff.activityLog.push({
+            id: `stf_act_${Date.now().toString(36)}_${staff.activityLog.length + 1}`,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            action: actionLabels[input.targetStatus],
+            fromStatus: currentStatus,
+            toStatus: input.targetStatus,
+            note: input.note?.trim() || undefined,
+          });
+          persistRuntimeStaff();
+          return cloneData(staff);
+        },
+      );
 
-    if (input.idempotencyKey) {
-      processedStaffMutations.set(input.idempotencyKey, cloneData(staff));
+      staffMutationsCache.set(
+        caller,
+        "transitionStaffStatus",
+        staff.propertyId,
+        input.idempotencyKey,
+        saved,
+      );
+      return buildSuccess(saved, {
+        orgId: caller.orgId,
+        propertyId: staff.propertyId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist staff transition; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("STF"),
+      };
     }
-    persistRuntimeStaff();
-
-    return buildSuccess(staff, { propertyId: staff.propertyId });
   }
 }

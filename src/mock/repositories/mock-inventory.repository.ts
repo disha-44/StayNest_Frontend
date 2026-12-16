@@ -57,9 +57,11 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveInventoryCategoryMasters(): DynamicMasterOptionDto[] {
+function getActiveInventoryCategoryMasters(
+  orgId = "org_sunrise_01",
+): DynamicMasterOptionDto[] {
   return runtimeMasters.filter(
-    (m) => m.group === "INVENTORY_CATEGORY" && m.isActive,
+    (m) => m.orgId === orgId && m.group === "INVENTORY_CATEGORY" && m.isActive,
   ).sort((a, b) => a.sortOrder - b.sortOrder);
 }
 
@@ -478,6 +480,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const newItem: OwnerInventoryItemDto = {
       id: newItemId,
       sku: rawSku,
+      orgId: property.orgId,
       name,
       categoryCode: matchedCategory.code,
       categoryLabel: matchedCategory.label,
@@ -505,6 +508,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const openingTx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
       transactionRef: generateTransactionRef(),
+      orgId: property.orgId,
       itemId: newItem.id,
       itemSku: newItem.sku,
       itemName: newItem.name,
@@ -628,6 +632,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
       transactionRef: generateTransactionRef(),
+      orgId: item.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,
@@ -768,6 +773,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
       transactionRef: generateTransactionRef(),
+      orgId: item.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,
@@ -923,6 +929,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
       transactionRef: generateTransactionRef(),
+      orgId: item.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,

@@ -28,6 +28,7 @@ import { ResidentDetailsDrawer } from "@/components/owner/resident-details-drawe
 import { ResidentFormDialog } from "@/components/owner/resident-form-dialog";
 import { OwnerCheckoutTab } from "@/components/owner/resident-checkout-workspace";
 import { OwnerOnboardingCheckInTab } from "@/components/owner/resident-onboarding-checkin-workspace";
+import { OwnerRenewalsTab } from "@/components/owner/resident-renewal-workspace";
 import { OwnerMoveOutRequestsTab } from "@/components/owner/resident-request-review-dialogs";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { DataTable, type DataTableColumn } from "@/components/tables/data-table";
@@ -53,6 +54,8 @@ import {
   type OwnerMoveOutRequestListResultDto,
   type OwnerOnboardingFilterStatus,
   type OwnerOnboardingListResultDto,
+  type OwnerRenewalFilterStatus,
+  type OwnerRenewalListResultDto,
   type OwnerRequestReviewFilterStatus,
   type OwnerResidentDto,
   type OwnerResidentListResultDto,
@@ -70,8 +73,18 @@ export function ResidentsWorkspace() {
   const onboardBookingParam = searchParams.get("onboardBookingId");
 
   const [activeTab, setActiveTab] = React.useState<
-    "residents" | "onboarding" | "check-in" | "move-out-requests" | "checkout"
+    | "residents"
+    | "onboarding"
+    | "check-in"
+    | "renewals"
+    | "move-out-requests"
+    | "checkout"
   >("residents");
+  const [renewalStatusFilter, setRenewalStatusFilter] =
+    React.useState<OwnerRenewalFilterStatus>("ALL");
+  const [renewalSearchText, setRenewalSearchText] = React.useState("");
+  const [renewalsData, setRenewalsData] =
+    React.useState<OwnerRenewalListResultDto | null>(null);
   const [onboardingCheckInStatusFilter, setOnboardingCheckInStatusFilter] =
     React.useState<OwnerOnboardingFilterStatus>("ALL");
   const [onboardingCheckInSearchText, setOnboardingCheckInSearchText] =
@@ -159,7 +172,11 @@ export function ResidentsWorkspace() {
         search: onboardingCheckInSearchText || undefined,
         status: onboardingCheckInStatusFilter,
       }),
-    ]).then(([res, morRes, coRes, onbRes]) => {
+      residentService.listOwnerRenewals(propertyId, {
+        search: renewalSearchText || undefined,
+        status: renewalStatusFilter,
+      }),
+    ]).then(([res, morRes, coRes, onbRes, renRes]) => {
         if (!active) return;
         if (morRes.success) {
           setMoveOutRequestsData(morRes.data);
@@ -169,6 +186,9 @@ export function ResidentsWorkspace() {
         }
         if (onbRes.success) {
           setOnboardingCheckInData(onbRes.data);
+        }
+        if (renRes.success) {
+          setRenewalsData(renRes.data);
         }
         setRequestId(res.requestId);
         if (!res.success) {
@@ -234,6 +254,8 @@ export function ResidentsWorkspace() {
     checkoutStatusFilter,
     onboardingCheckInSearchText,
     onboardingCheckInStatusFilter,
+    renewalSearchText,
+    renewalStatusFilter,
   ]);
 
   const handleResetFilters = () => {
@@ -653,6 +675,37 @@ export function ResidentsWorkspace() {
         </div>
       )}
 
+      {(renewalsData?.pendingCount ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-primary/25 bg-[#EEECFF]/60 px-4 py-3 text-xs">
+          <div className="flex items-start gap-2.5">
+            <CalendarClock
+              className="mt-0.5 h-4 w-4 shrink-0 text-primary"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-semibold text-[#191B32]">
+                {renewalsData?.pendingCount} resident stay extension{" "}
+                {renewalsData?.pendingCount === 1
+                  ? "request awaits"
+                  : "requests await"}{" "}
+                Owner review
+              </p>
+              <p className="mt-0.5 text-[#5B6074]">
+                Verify bed availability and estimated rent before extending active bookings cleanly.
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setActiveTab("renewals")}
+          >
+            Review renewals ({renewalsData?.pendingCount})
+          </Button>
+        </div>
+      )}
+
       {/* Main Tabs */}
       <Tabs
         value={activeTab}
@@ -662,6 +715,7 @@ export function ResidentsWorkspace() {
               | "residents"
               | "onboarding"
               | "check-in"
+              | "renewals"
               | "move-out-requests"
               | "checkout",
           )
@@ -681,6 +735,9 @@ export function ResidentsWorkspace() {
               (onboardingCheckInData?.paymentReviewCount ?? 0) +
               (onboardingCheckInData?.readyForCheckInCount ?? 0)}
             )
+          </TabsTrigger>
+          <TabsTrigger value="renewals">
+            Renewals &amp; Extensions ({renewalsData?.pendingCount ?? 0})
           </TabsTrigger>
           <TabsTrigger value="move-out-requests">
             Move-out requests ({moveOutRequestsData?.pendingCount ?? 0})
@@ -1106,6 +1163,18 @@ export function ResidentsWorkspace() {
             searchText={onboardingCheckInSearchText}
             onStatusFilterChange={setOnboardingCheckInStatusFilter}
             onSearchTextChange={setOnboardingCheckInSearchText}
+            onUpdated={() => setRefreshToken((n) => n + 1)}
+          />
+        </TabsContent>
+
+        <TabsContent value="renewals" className="mt-4">
+          <OwnerRenewalsTab
+            propertyId={propertyId}
+            data={renewalsData}
+            statusFilter={renewalStatusFilter}
+            searchText={renewalSearchText}
+            onStatusFilterChange={setRenewalStatusFilter}
+            onSearchTextChange={setRenewalSearchText}
             onUpdated={() => setRefreshToken((n) => n + 1)}
           />
         </TabsContent>

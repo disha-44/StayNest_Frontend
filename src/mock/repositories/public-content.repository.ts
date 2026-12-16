@@ -19,8 +19,8 @@ import { MOCK_PUBLIC_POLICIES } from "@/mock/data/public/public-policies";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
 import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
+  getCmsHomepageForOrg,
   hydrateRuntimeStore,
-  runtimeCmsHomepage,
   runtimeMealSchedules,
   runtimePropertyMealConfigs,
 } from "@/mock/repositories/booking-inventory-store";
@@ -87,13 +87,14 @@ const OWNER_LEAD_IN_FLIGHT_STORE = new Map<
 export class MockPublicContentRepository implements IPublicContentRepository {
   async getHomepageContent(): Promise<ApiResponse<PublicHomepageContentDto>> {
     hydrateRuntimeStore();
-    if (runtimeCmsHomepage.publicationStatus === "PUBLISHED") {
-      const publishedHomepage = structuredClone(runtimeCmsHomepage.published);
-      publishedHomepage.seo = structuredClone(runtimeCmsHomepage.seoPublished);
+    const homepageRecord = getCmsHomepageForOrg();
+    if (homepageRecord.publicationStatus === "PUBLISHED") {
+      const publishedHomepage = structuredClone(homepageRecord.published);
+      publishedHomepage.seo = structuredClone(homepageRecord.seoPublished);
       return buildMockSuccess(publishedHomepage);
     }
     const fallback = structuredClone(MOCK_HOMEPAGE_CONTENT);
-    fallback.seo = structuredClone(runtimeCmsHomepage.seoPublished);
+    fallback.seo = structuredClone(homepageRecord.seoPublished);
     return buildMockSuccess(fallback);
   }
 

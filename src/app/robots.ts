@@ -7,7 +7,7 @@ export default function robots(): MetadataRoute.Robots {
       {
         userAgent: "*",
         allow: "/",
-        disallow: ["/admin", "/portal", "/staff", "/login"],
+        disallow: ["/admin", "/portal", "/staff", "/platform-admin", "/login"],
       },
     ],
     sitemap: toAbsoluteUrl("/sitemap.xml"),

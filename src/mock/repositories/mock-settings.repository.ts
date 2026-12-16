@@ -4,17 +4,19 @@ import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { MOCK_FEATURED_PROPERTIES } from "@/mock/data/public/featured-properties";
 import { MOCK_DYNAMIC_MASTER_CATEGORIES, MOCK_MASTERS } from "@/mock/data/seed";
 import {
+  getGeneralPreferencesForOrg,
+  getNotificationPreferencesForOrg,
   hydrateRuntimeStore,
   persistRuntimeMeals,
   persistRuntimeSettings,
   runtimeExpenses,
-  runtimeGeneralPreferences,
+  runtimeGeneralPreferencesByOrg,
   runtimeInventoryItems,
   runtimeMasters,
   runtimeMealAttendance,
   runtimeMealPlans,
   runtimeMealSchedules,
-  runtimeNotificationPreferences,
+  runtimeNotificationPreferencesByOrg,
   runtimeOperationalSettings,
   runtimePayments,
   runtimeProperties,
@@ -26,6 +28,18 @@ import {
   runtimeStaff,
 } from "@/mock/repositories/booking-inventory-store";
 import type { ISettingsRepository } from "@/mock/repositories/interfaces";
+import {
+  executeWithStoreRollback,
+  snapshotArrayStore,
+  snapshotRecordStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  assertSameOrg,
+  OWNER_ADMIN_PORTAL_ROLES,
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
 import type { ApiResponse } from "@/types/api";
 import type {
   DeleteDynamicMasterOptionInput,
@@ -44,17 +58,26 @@ import type {
   SaveOwnerPropertySettingsInput,
 } from "@/types/entities";
 
-const processedPropMutations = new Map<string, OwnerPropertySettingsDto>();
-const processedGeneralMutations = new Map<string, OwnerGeneralPreferencesDto>();
-const processedOpMutations = new Map<string, OwnerOperationalSettingsDto>();
-const processedNotifMutations = new Map<
-  string,
-  OwnerNotificationPreferencesDto
->();
-const processedMasterMutations = new Map<string, DynamicMasterOptionDto>();
+const propMutationsCache = new TenantIdempotencyCache<OwnerPropertySettingsDto>();
+const generalMutationsCache = new TenantIdempotencyCache<OwnerGeneralPreferencesDto>();
+const opMutationsCache = new TenantIdempotencyCache<OwnerOperationalSettingsDto>();
+const notifMutationsCache = new TenantIdempotencyCache<OwnerNotificationPreferencesDto>();
+const masterMutationsCache = new TenantIdempotencyCache<DynamicMasterOptionDto>();
 
-const OWNER_ACTOR = "Vikram Chatterjee (Owner · Demo)";
 const SEED_MASTER_IDS = new Set(MOCK_MASTERS.map((m) => m.id));
+
+function captureSettingsSnapshots() {
+  return [
+    snapshotArrayStore(runtimeProperties),
+    snapshotArrayStore(runtimeMasters),
+    snapshotArrayStore(runtimePropertySettings),
+    snapshotArrayStore(runtimeOperationalSettings),
+    snapshotArrayStore(runtimePropertyMealConfigs),
+    snapshotArrayStore(runtimeSettingsAuditLog),
+    snapshotRecordStore(runtimeGeneralPreferencesByOrg),
+    snapshotRecordStore(runtimeNotificationPreferencesByOrg),
+  ];
+}
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -77,36 +100,51 @@ function buildSuccess<T>(
 }
 
 function appendAudit(
-  entry: Omit<OwnerSettingsAuditEntryDto, "id" | "timestampIso" | "actorLabel" | "isDemoMock">,
+  caller: VerifiedCallerContext,
+  entry: Omit<
+    OwnerSettingsAuditEntryDto,
+    "id" | "orgId" | "timestampIso" | "actorLabel" | "isDemoMock"
+  >,
 ): void {
   runtimeSettingsAuditLog.unshift({
     id: `set_aud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     ...entry,
+    orgId: caller.orgId,
     timestampIso: new Date().toISOString(),
-    actorLabel: OWNER_ACTOR,
+    actorLabel: caller.actorLabel,
     isDemoMock: true,
   });
 }
 
-function computeMasterReferences(item: DynamicMasterOptionDto): {
+function computeMasterReferences(
+  item: DynamicMasterOptionDto,
+  orgId: string,
+): {
   count: number;
   summary: string;
 } {
+  const orgPropIds = new Set(
+    runtimeProperties.filter((p) => p.orgId === orgId).map((p) => p.id),
+  );
+  const orgRooms = runtimeRooms.filter(
+    (r) => r.orgId === orgId || orgPropIds.has(r.propertyId),
+  );
+
   let count = 0;
   let source = "master options";
   if (item.group === "ROOM_CATEGORY") {
-    count = runtimeRooms.filter((r) => r.categoryCode === item.code).length;
+    count = orgRooms.filter((r) => r.categoryCode === item.code).length;
     source = "rooms";
   } else if (item.group === "ROOM_TYPE") {
-    count = runtimeRooms.filter(
+    count = orgRooms.filter(
       (r) => (r.roomTypeCode ?? "STANDARD") === item.code,
     ).length;
     source = "rooms";
   } else if (item.group === "COOLING_TYPE") {
-    count = runtimeRooms.filter((r) => r.coolingCode === item.code).length;
+    count = orgRooms.filter((r) => r.coolingCode === item.code).length;
     source = "rooms";
   } else if (item.group === "BED_TYPE") {
-    count = runtimeRooms
+    count = orgRooms
       .flatMap((r) => r.beds)
       .filter((b) =>
         item.code === "BUNK_BED"
@@ -115,54 +153,72 @@ function computeMasterReferences(item: DynamicMasterOptionDto): {
       ).length;
     source = "beds";
   } else if (item.group === "AMENITY") {
-    const roomRefs = runtimeRooms.filter((r) =>
+    const roomRefs = orgRooms.filter((r) =>
       r.amenityCodes.includes(item.code),
     ).length;
-    const pubRefs = MOCK_FEATURED_PROPERTIES.filter((p) =>
-      p.amenityCodes.includes(item.code),
+    const pubRefs = MOCK_FEATURED_PROPERTIES.filter(
+      (p) => orgPropIds.has(p.id) && p.amenityCodes.includes(item.code),
     ).length;
     count = roomRefs + pubRefs;
     source = "rooms & listings";
   } else if (item.group === "MEAL_SLOT") {
     count =
-      runtimeMealSchedules.filter((s) => s.slotCode === item.code).length +
-      runtimeMealPlans.filter((p) =>
-        p.includedSlots.includes(
-          item.code as "BREAKFAST" | "LUNCH" | "SNACKS" | "DINNER",
-        ),
+      runtimeMealSchedules.filter(
+        (s) => (s.orgId === orgId || orgPropIds.has(s.propertyId)) && s.slotCode === item.code,
       ).length +
-      runtimeMealAttendance.filter((a) => a.slotCode === item.code).length;
+      runtimeMealPlans.filter(
+        (p) =>
+          (p.orgId === orgId || orgPropIds.has(p.propertyId)) &&
+          p.includedSlots.includes(
+            item.code as "BREAKFAST" | "LUNCH" | "SNACKS" | "DINNER",
+          ),
+      ).length +
+      runtimeMealAttendance.filter(
+        (a) => (a.orgId === orgId || orgPropIds.has(a.propertyId)) && a.slotCode === item.code,
+      ).length;
     source = "meal schedules, plans & logs";
   } else if (item.group === "ACCOMMODATION_TYPE") {
     count =
-      runtimePropertySettings.filter((p) => p.accommodationType === item.code)
-        .length +
-      MOCK_FEATURED_PROPERTIES.filter((p) => p.accommodationType === item.code)
-        .length;
+      runtimePropertySettings.filter(
+        (p) => orgPropIds.has(p.propertyId) && p.accommodationType === item.code,
+      ).length +
+      MOCK_FEATURED_PROPERTIES.filter(
+        (p) => orgPropIds.has(p.id) && p.accommodationType === item.code,
+      ).length;
     source = "properties";
   } else if (item.group === "STAFF_ROLE") {
-    count = runtimeStaff.filter((s) => s.roleCode === item.code).length;
+    count = runtimeStaff.filter(
+      (s) => (s.orgId === orgId || orgPropIds.has(s.propertyId)) && s.roleCode === item.code,
+    ).length;
     source = "staff records";
   } else if (item.group === "SERVICE_CATEGORY") {
     count = runtimeServiceRequests.filter(
-      (sr) => sr.categoryCode === item.code,
+      (sr) => (sr.orgId === orgId || orgPropIds.has(sr.propertyId)) && sr.categoryCode === item.code,
     ).length;
     source = "service requests";
   } else if (item.group === "INVENTORY_CATEGORY") {
     count = runtimeInventoryItems.filter(
-      (it) => it.categoryCode === item.code,
+      (it) => (it.orgId === orgId || orgPropIds.has(it.propertyId)) && it.categoryCode === item.code,
     ).length;
     source = "inventory items";
   } else if (item.group === "PAYMENT_MODE") {
     count =
-      runtimePayments.filter((p) => p.paymentModeCode === item.code).length +
-      runtimeExpenses.filter((e) => e.paymentModeCode === item.code).length;
+      runtimePayments.filter(
+        (p) => (p.orgId === orgId || orgPropIds.has(p.propertyId)) && p.paymentModeCode === item.code,
+      ).length +
+      runtimeExpenses.filter(
+        (e) => (e.orgId === orgId || orgPropIds.has(e.propertyId)) && e.paymentModeCode === item.code,
+      ).length;
     source = "finance receipts & expenses";
   } else if (item.group === "PAYMENT_CATEGORY") {
-    count = runtimePayments.filter((p) => p.categoryCode === item.code).length;
+    count = runtimePayments.filter(
+      (p) => (p.orgId === orgId || orgPropIds.has(p.propertyId)) && p.categoryCode === item.code,
+    ).length;
     source = "payment receipts";
   } else if (item.group === "EXPENSE_CATEGORY") {
-    count = runtimeExpenses.filter((e) => e.categoryCode === item.code).length;
+    count = runtimeExpenses.filter(
+      (e) => (e.orgId === orgId || orgPropIds.has(e.propertyId)) && e.categoryCode === item.code,
+    ).length;
     source = "expense entries";
   }
 
@@ -180,15 +236,23 @@ export class MockSettingsRepository implements ISettingsRepository {
     propertyId: string,
   ): Promise<ApiResponse<OwnerSettingsWorkspaceDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "property.manage",
+      allowedRoles: [...OWNER_ADMIN_PORTAL_ROLES],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    const property = runtimeProperties.find((p) => p.id === propertyId);
-    const propertySettings = runtimePropertySettings.find(
-      (s) => s.propertyId === propertyId,
-    );
-    const opSettings = runtimeOperationalSettings.find(
-      (s) => s.propertyId === propertyId,
-    );
-    if (!property || !propertySettings || !opSettings) {
+    const { caller, property } = auth.data;
+    if (!property) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
@@ -198,9 +262,24 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    // Always project canonical mealsServiceEnabled & mealPolicyNote from runtimePropertyMealConfigs
+    const propertySettings = runtimePropertySettings.find(
+      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
+    );
+    const opSettings = runtimeOperationalSettings.find(
+      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
+    );
+    if (!propertySettings || !opSettings) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Selected property settings could not be found.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
     const liveMealCfg = runtimePropertyMealConfigs.find(
-      (c) => c.propertyId === propertyId,
+      (c) => c.propertyId === property.id && c.orgId === caller.orgId,
     );
     if (liveMealCfg) {
       opSettings.mealsServiceEnabled = liveMealCfg.mealsServiceEnabled;
@@ -208,13 +287,14 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const masters: OwnerDynamicMasterRecordDto[] = [...runtimeMasters]
+      .filter((item) => item.orgId === caller.orgId)
       .sort((a, b) =>
         a.group === b.group
           ? a.sortOrder - b.sortOrder
           : a.group.localeCompare(b.group),
       )
       .map((item) => {
-        const ref = computeMasterReferences(item);
+        const ref = computeMasterReferences(item, caller.orgId);
         return {
           ...cloneData(item),
           referenceCount: ref.count,
@@ -228,21 +308,28 @@ export class MockSettingsRepository implements ISettingsRepository {
       .map((cat) => cloneData(cat));
 
     const scopedAudit = runtimeSettingsAuditLog.filter(
-      (a) => a.scope !== "PROPERTY" || a.propertyId === propertyId,
+      (a) =>
+        a.orgId === caller.orgId &&
+        (a.scope !== "PROPERTY" || a.propertyId === property.id),
+    );
+
+    const generalPreferences = getGeneralPreferencesForOrg(caller.orgId);
+    const notificationPreferences = getNotificationPreferencesForOrg(
+      caller.orgId,
     );
 
     return buildSuccess(
       {
         property,
         propertySettings,
-        generalPreferences: runtimeGeneralPreferences,
+        generalPreferences,
         operationalSettings: opSettings,
-        notificationPreferences: runtimeNotificationPreferences,
+        notificationPreferences,
         masterCategories,
         masters,
         auditHistory: scopedAudit,
       },
-      { propertyId: property.id },
+      { orgId: caller.orgId, propertyId: property.id },
     );
   }
 
@@ -250,10 +337,42 @@ export class MockSettingsRepository implements ISettingsRepository {
     input: SaveOwnerPropertySettingsInput,
   ): Promise<ApiResponse<OwnerPropertySettingsDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "property.manage",
+      allowedRoles: [...OWNER_ADMIN_PORTAL_ROLES],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (input.idempotencyKey && processedPropMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedPropMutations.get(input.idempotencyKey)!, {
-        propertyId: input.propertyId,
+    const { caller, property } = auth.data;
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Selected property settings could not be found.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
+    const cached = propMutationsCache.get(
+      caller,
+      "savePropertySettings",
+      property.id,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
+        propertyId: property.id,
         idempotentReplay: true,
       });
     }
@@ -269,11 +388,10 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const property = runtimeProperties.find((p) => p.id === input.propertyId);
     const settings = runtimePropertySettings.find(
-      (s) => s.propertyId === input.propertyId,
+      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
     );
-    if (!property || !settings) {
+    if (!settings) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
@@ -348,59 +466,95 @@ export class MockSettingsRepository implements ISettingsRepository {
     if (settings.contactPhone !== phone || settings.contactEmail !== email)
       changes.push("Updated property contact details");
 
-    const nowIso = new Date().toISOString();
-    settings.name = name;
-    settings.propertyTypeCode = input.propertyTypeCode;
-    settings.accommodationType = input.accommodationType;
-    settings.locality = locality;
-    settings.city = city;
-    settings.addressLine = addressLine;
-    settings.contactPhone = phone;
-    settings.contactEmail = email;
-    settings.shortDescription = shortDescription;
-    settings.operatingStatus = input.operatingStatus;
-    settings.published = input.published;
-    settings.updatedAtIso = nowIso;
-    settings.updatedBy = OWNER_ACTOR;
+    try {
+      const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
+        const nowIso = new Date().toISOString();
+        settings.name = name;
+        settings.propertyTypeCode = input.propertyTypeCode;
+        settings.accommodationType = input.accommodationType;
+        settings.locality = locality;
+        settings.city = city;
+        settings.addressLine = addressLine;
+        settings.contactPhone = phone;
+        settings.contactEmail = email;
+        settings.shortDescription = shortDescription;
+        settings.operatingStatus = input.operatingStatus;
+        settings.published = input.published;
+        settings.updatedAtIso = nowIso;
+        settings.updatedBy = caller.actorLabel;
 
-    // Synchronize safe summary metadata cleanly (never alters rooms/beds/bookings/residents/finance)
-    property.name = name;
-    property.locality = locality;
-    property.city = city;
-    property.propertyTypeCode = input.propertyTypeCode;
-    property.status = input.operatingStatus;
-    property.published = input.published;
+        property.name = name;
+        property.locality = locality;
+        property.city = city;
+        property.propertyTypeCode = input.propertyTypeCode;
+        property.status = input.operatingStatus;
+        property.published = input.published;
 
-    appendAudit({
-      scope: "PROPERTY",
-      propertyId: property.id,
-      propertyCode: property.code,
-      categoryLabel: "Property Settings",
-      settingChanged:
-        changes.length > 0 ? changes.join("; ") : "Property profile reviewed",
-      previousValue: property.code,
-      newValue: `${name} (${input.operatingStatus})`,
-      reason: input.reason?.trim() || undefined,
-    });
+        appendAudit(caller, {
+          scope: "PROPERTY",
+          propertyId: property.id,
+          propertyCode: property.code,
+          categoryLabel: "Property Settings",
+          settingChanged:
+            changes.length > 0 ? changes.join("; ") : "Property profile reviewed",
+          previousValue: property.code,
+          newValue: `${name} (${input.operatingStatus})`,
+          reason: input.reason?.trim() || undefined,
+        });
 
-    persistRuntimeSettings();
-    if (input.idempotencyKey) {
-      processedPropMutations.set(input.idempotencyKey, cloneData(settings));
+        persistRuntimeSettings();
+        return cloneData(settings);
+      });
+
+      propMutationsCache.set(
+        caller,
+        "savePropertySettings",
+        property.id,
+        input.idempotencyKey,
+        saved,
+      );
+
+      return buildSuccess(saved, { orgId: caller.orgId, propertyId: property.id });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist Property Settings; all changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
-
-    return buildSuccess(settings, { propertyId: property.id });
   }
 
   async saveGeneralPreferences(
     input: SaveOwnerGeneralPreferencesInput,
   ): Promise<ApiResponse<OwnerGeneralPreferencesDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      requiredPermission: "org.manage",
+      allowedRoles: ["ORG_OWNER", "ORG_ADMIN"],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedGeneralMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(processedGeneralMutations.get(input.idempotencyKey)!, {
+    const { caller } = auth.data;
+    const cached = generalMutationsCache.get(
+      caller,
+      "saveGeneralPreferences",
+      caller.orgId,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
         idempotentReplay: true,
       });
     }
@@ -416,45 +570,95 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const prevSummary = `${runtimeGeneralPreferences.dateFormat} / ${runtimeGeneralPreferences.currencyDisplay} / ${runtimeGeneralPreferences.defaultReportPeriod}`;
-    const nowIso = new Date().toISOString();
+    try {
+      const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
+        const generalPrefs = getGeneralPreferencesForOrg(caller.orgId);
+        const prevSummary = `${generalPrefs.dateFormat} / ${generalPrefs.currencyDisplay} / ${generalPrefs.defaultReportPeriod}`;
+        const nowIso = new Date().toISOString();
 
-    runtimeGeneralPreferences.defaultReportPeriod = input.defaultReportPeriod;
-    runtimeGeneralPreferences.dateFormat = input.dateFormat;
-    runtimeGeneralPreferences.currencyDisplay = input.currencyDisplay;
-    runtimeGeneralPreferences.defaultTablePageSize = input.defaultTablePageSize;
-    runtimeGeneralPreferences.compactTables = input.compactTables;
-    runtimeGeneralPreferences.showDemoBadges = input.showDemoBadges;
-    runtimeGeneralPreferences.updatedAtIso = nowIso;
-    runtimeGeneralPreferences.updatedBy = OWNER_ACTOR;
+        generalPrefs.orgId = caller.orgId;
+        generalPrefs.defaultReportPeriod = input.defaultReportPeriod;
+        generalPrefs.dateFormat = input.dateFormat;
+        generalPrefs.currencyDisplay = input.currencyDisplay;
+        generalPrefs.defaultTablePageSize = input.defaultTablePageSize;
+        generalPrefs.compactTables = input.compactTables;
+        generalPrefs.showDemoBadges = input.showDemoBadges;
+        generalPrefs.updatedAtIso = nowIso;
+        generalPrefs.updatedBy = caller.actorLabel;
 
-    appendAudit({
-      scope: "PREFERENCES",
-      categoryLabel: "General Preferences",
-      settingChanged: "Display & default reporting preferences",
-      previousValue: prevSummary,
-      newValue: `${input.dateFormat} / ${input.currencyDisplay} / ${input.defaultReportPeriod}`,
-    });
+        appendAudit(caller, {
+          scope: "PREFERENCES",
+          categoryLabel: "General Preferences",
+          settingChanged: "Display & default reporting preferences",
+          previousValue: prevSummary,
+          newValue: `${input.dateFormat} / ${input.currencyDisplay} / ${input.defaultReportPeriod}`,
+        });
 
-    persistRuntimeSettings();
-    if (input.idempotencyKey) {
-      processedGeneralMutations.set(
+        persistRuntimeSettings();
+        return cloneData(generalPrefs);
+      });
+
+      generalMutationsCache.set(
+        caller,
+        "saveGeneralPreferences",
+        caller.orgId,
         input.idempotencyKey,
-        cloneData(runtimeGeneralPreferences),
+        saved,
       );
-    }
 
-    return buildSuccess(runtimeGeneralPreferences);
+      return buildSuccess(saved, { orgId: caller.orgId });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist General Preferences; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
   }
 
   async saveOperationalSettings(
     input: SaveOwnerOperationalSettingsInput,
   ): Promise<ApiResponse<OwnerOperationalSettingsDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "property.manage",
+      allowedRoles: [...OWNER_ADMIN_PORTAL_ROLES],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (input.idempotencyKey && processedOpMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedOpMutations.get(input.idempotencyKey)!, {
-        propertyId: input.propertyId,
+    const { caller, property } = auth.data;
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Operational settings could not be found for this property.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
+    const cached = opMutationsCache.get(
+      caller,
+      "saveOperationalSettings",
+      property.id,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
+        propertyId: property.id,
         idempotentReplay: true,
       });
     }
@@ -470,11 +674,10 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const property = runtimeProperties.find((p) => p.id === input.propertyId);
     const op = runtimeOperationalSettings.find(
-      (s) => s.propertyId === input.propertyId,
+      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
     );
-    if (!property || !op) {
+    if (!op) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
@@ -500,71 +703,107 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const prevMealState = op.mealsServiceEnabled ? "Enabled" : "Disabled";
-    const nowIso = new Date().toISOString();
+    try {
+      const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
+        const prevMealState = op.mealsServiceEnabled ? "Enabled" : "Disabled";
+        const nowIso = new Date().toISOString();
 
-    op.mealsServiceEnabled = input.mealsServiceEnabled;
-    op.mealPolicyNote = input.mealPolicyNote.trim() || op.mealPolicyNote;
-    op.defaultBillingDay = input.defaultBillingDay;
-    op.defaultNoticePeriodDays = input.defaultNoticePeriodDays;
-    op.requireNoticeBeforeCheckout = input.requireNoticeBeforeCheckout;
-    op.allowPublicVisitRequests = input.allowPublicVisitRequests;
-    op.serviceRequestSlaDays = input.serviceRequestSlaDays;
-    op.updatedAtIso = nowIso;
-    op.updatedBy = OWNER_ACTOR;
+        op.mealsServiceEnabled = input.mealsServiceEnabled;
+        op.mealPolicyNote = input.mealPolicyNote.trim() || op.mealPolicyNote;
+        op.defaultBillingDay = input.defaultBillingDay;
+        op.defaultNoticePeriodDays = input.defaultNoticePeriodDays;
+        op.requireNoticeBeforeCheckout = input.requireNoticeBeforeCheckout;
+        op.allowPublicVisitRequests = input.allowPublicVisitRequests;
+        op.serviceRequestSlaDays = input.serviceRequestSlaDays;
+        op.updatedAtIso = nowIso;
+        op.updatedBy = caller.actorLabel;
 
-    // Single Source of Truth synchronization with Meals module & public /menu
-    let mealCfg = runtimePropertyMealConfigs.find(
-      (c) => c.propertyId === property.id,
-    );
-    if (!mealCfg) {
-      mealCfg = {
-        propertyId: property.id,
-        mealsServiceEnabled: input.mealsServiceEnabled,
-        mealPolicyNote: op.mealPolicyNote,
-        updatedAtIso: nowIso,
-        updatedBy: OWNER_ACTOR,
-        isDemoMock: true,
+        const existingMealCfg = runtimePropertyMealConfigs.find(
+          (c) => c.propertyId === property.id && c.orgId === caller.orgId,
+        );
+        if (!existingMealCfg) {
+          runtimePropertyMealConfigs.push({
+            orgId: caller.orgId,
+            propertyId: property.id,
+            mealsServiceEnabled: input.mealsServiceEnabled,
+            mealPolicyNote: op.mealPolicyNote,
+            updatedAtIso: nowIso,
+            updatedBy: caller.actorLabel,
+            isDemoMock: true,
+          });
+        } else {
+          existingMealCfg.orgId = caller.orgId;
+          existingMealCfg.mealsServiceEnabled = input.mealsServiceEnabled;
+          existingMealCfg.mealPolicyNote = op.mealPolicyNote;
+          existingMealCfg.updatedAtIso = nowIso;
+          existingMealCfg.updatedBy = caller.actorLabel;
+        }
+
+        appendAudit(caller, {
+          scope: "PROPERTY",
+          propertyId: property.id,
+          propertyCode: property.code,
+          categoryLabel: "Operational Settings",
+          settingChanged: `Meals: ${input.mealsServiceEnabled ? "Enabled" : "Disabled"}, Billing day ${input.defaultBillingDay}, Notice ${input.defaultNoticePeriodDays}d, SLA ${input.serviceRequestSlaDays}d`,
+          previousValue: `Meals ${prevMealState}`,
+          newValue: `Meals ${input.mealsServiceEnabled ? "Enabled" : "Disabled"}`,
+          reason: input.reason?.trim() || undefined,
+        });
+
+        persistRuntimeMeals();
+        persistRuntimeSettings();
+        return cloneData(op);
+      });
+
+      opMutationsCache.set(
+        caller,
+        "saveOperationalSettings",
+        property.id,
+        input.idempotencyKey,
+        saved,
+      );
+
+      return buildSuccess(saved, { orgId: caller.orgId, propertyId: property.id });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist Operational Settings; all changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
       };
-      runtimePropertyMealConfigs.push(mealCfg);
-    } else {
-      mealCfg.mealsServiceEnabled = input.mealsServiceEnabled;
-      mealCfg.mealPolicyNote = op.mealPolicyNote;
-      mealCfg.updatedAtIso = nowIso;
-      mealCfg.updatedBy = OWNER_ACTOR;
     }
-
-    appendAudit({
-      scope: "PROPERTY",
-      propertyId: property.id,
-      propertyCode: property.code,
-      categoryLabel: "Operational Settings",
-      settingChanged: `Meals: ${input.mealsServiceEnabled ? "Enabled" : "Disabled"}, Billing day ${input.defaultBillingDay}, Notice ${input.defaultNoticePeriodDays}d, SLA ${input.serviceRequestSlaDays}d`,
-      previousValue: `Meals ${prevMealState}`,
-      newValue: `Meals ${input.mealsServiceEnabled ? "Enabled" : "Disabled"}`,
-      reason: input.reason?.trim() || undefined,
-    });
-
-    persistRuntimeMeals();
-    persistRuntimeSettings();
-
-    if (input.idempotencyKey) {
-      processedOpMutations.set(input.idempotencyKey, cloneData(op));
-    }
-
-    return buildSuccess(op, { propertyId: property.id });
   }
 
   async saveNotificationPreferences(
     input: SaveOwnerNotificationPreferencesInput,
   ): Promise<ApiResponse<OwnerNotificationPreferencesDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      requiredPermission: "org.manage",
+      allowedRoles: ["ORG_OWNER", "ORG_ADMIN"],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedNotifMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(processedNotifMutations.get(input.idempotencyKey)!, {
+    const { caller } = auth.data;
+    const cached = notifMutationsCache.get(
+      caller,
+      "saveNotificationPreferences",
+      caller.orgId,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
         idempotentReplay: true,
       });
     }
@@ -580,56 +819,90 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const nowIso = new Date().toISOString();
-    runtimeNotificationPreferences.bookingAlerts = input.bookingAlerts;
-    runtimeNotificationPreferences.paymentAlerts = input.paymentAlerts;
-    runtimeNotificationPreferences.serviceRequestAlerts =
-      input.serviceRequestAlerts;
-    runtimeNotificationPreferences.lowStockAlerts = input.lowStockAlerts;
-    runtimeNotificationPreferences.mealAlerts = input.mealAlerts;
-    runtimeNotificationPreferences.updatedAtIso = nowIso;
-    runtimeNotificationPreferences.updatedBy = OWNER_ACTOR;
+    try {
+      const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
+        const nowIso = new Date().toISOString();
+        const notifPrefs = getNotificationPreferencesForOrg(caller.orgId);
+        notifPrefs.orgId = caller.orgId;
+        notifPrefs.bookingAlerts = input.bookingAlerts;
+        notifPrefs.paymentAlerts = input.paymentAlerts;
+        notifPrefs.serviceRequestAlerts = input.serviceRequestAlerts;
+        notifPrefs.lowStockAlerts = input.lowStockAlerts;
+        notifPrefs.mealAlerts = input.mealAlerts;
+        notifPrefs.updatedAtIso = nowIso;
+        notifPrefs.updatedBy = caller.actorLabel;
 
-    const activeCount = [
-      input.bookingAlerts,
-      input.paymentAlerts,
-      input.serviceRequestAlerts,
-      input.lowStockAlerts,
-      input.mealAlerts,
-    ].filter(Boolean).length;
+        const activeCount = [
+          input.bookingAlerts,
+          input.paymentAlerts,
+          input.serviceRequestAlerts,
+          input.lowStockAlerts,
+          input.mealAlerts,
+        ].filter(Boolean).length;
 
-    appendAudit({
-      scope: "PREFERENCES",
-      categoryLabel: "Notification Preferences",
-      settingChanged: "Demo alert channel toggles (no external delivery wired)",
-      previousValue: "Previous demo alert state",
-      newValue: `${activeCount} of 5 alert topics enabled (demo-only)`,
-    });
+        appendAudit(caller, {
+          scope: "PREFERENCES",
+          categoryLabel: "Notification Preferences",
+          settingChanged: "Demo alert channel toggles (no external delivery wired)",
+          previousValue: "Previous demo alert state",
+          newValue: `${activeCount} of 5 alert topics enabled (demo-only)`,
+        });
 
-    persistRuntimeSettings();
-    if (input.idempotencyKey) {
-      processedNotifMutations.set(
+        persistRuntimeSettings();
+        return cloneData(notifPrefs);
+      });
+
+      notifMutationsCache.set(
+        caller,
+        "saveNotificationPreferences",
+        caller.orgId,
         input.idempotencyKey,
-        cloneData(runtimeNotificationPreferences),
+        saved,
       );
-    }
 
-    return buildSuccess(runtimeNotificationPreferences);
+      return buildSuccess(saved, { orgId: caller.orgId });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist Notification Preferences; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
   }
 
   async saveDynamicMasterOption(
     input: SaveDynamicMasterOptionInput,
   ): Promise<ApiResponse<DynamicMasterOptionDto>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      requiredPermission: "org.manage",
+      allowedRoles: ["ORG_OWNER", "ORG_ADMIN"],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedMasterMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedMasterMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
-      );
+    const { caller } = auth.data;
+    const cached = masterMutationsCache.get(
+      caller,
+      "saveDynamicMasterOption",
+      caller.orgId,
+      input.idempotencyKey,
+    );
+    if (cached) {
+      return buildSuccess(cached, {
+        orgId: caller.orgId,
+        idempotentReplay: true,
+      });
     }
 
     if (input.simulateFailure) {
@@ -656,8 +929,32 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
+    if (input.masterId) {
+      const existing = runtimeMasters.find((m) => m.id === input.masterId);
+      if (!existing) {
+        return {
+          success: false,
+          error: createApiErrorDetail(404, {
+            message: "Master value could not be found.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      const orgCheck = assertSameOrg(caller, existing.orgId, "dynamic master");
+      if (!orgCheck.ok) {
+        return {
+          success: false,
+          error: createApiErrorDetail(orgCheck.status, {
+            message: orgCheck.message,
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+    }
+
     const duplicate = runtimeMasters.find(
       (m) =>
+        m.orgId === caller.orgId &&
         m.group === input.group &&
         m.id !== input.masterId &&
         (m.code.toUpperCase() === cleanCode ||
@@ -676,9 +973,10 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    let saved: DynamicMasterOptionDto;
     if (input.masterId) {
-      const existing = runtimeMasters.find((m) => m.id === input.masterId);
+      const existing = runtimeMasters.find(
+        (m) => m.id === input.masterId && m.orgId === caller.orgId,
+      );
       if (!existing) {
         return {
           success: false,
@@ -700,56 +998,95 @@ export class MockSettingsRepository implements ISettingsRepository {
           requestId: generateRequestId("ERR"),
         };
       }
+    }
 
-      const prevState = `${existing.label} (${existing.isActive ? "Active" : "Inactive"})`;
-      existing.label = cleanLabel;
-      existing.sortOrder = input.sortOrder;
-      existing.isActive = input.isActive;
-      saved = existing;
+    try {
+      const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
+        let mutated: DynamicMasterOptionDto;
+        if (input.masterId) {
+          const existing = runtimeMasters.find(
+            (m) => m.id === input.masterId && m.orgId === caller.orgId,
+          )!;
+          const prevState = `${existing.label} (${existing.isActive ? "Active" : "Inactive"})`;
+          existing.label = cleanLabel;
+          existing.sortOrder = input.sortOrder;
+          existing.isActive = input.isActive;
+          mutated = existing;
 
-      appendAudit({
-        scope: "GLOBAL",
-        categoryLabel: "Dynamic Masters",
-        settingChanged: `${existing.group} · ${existing.code}`,
-        previousValue: prevState,
-        newValue: `${cleanLabel} (${input.isActive ? "Active" : "Inactive"})`,
-        reason: input.reason?.trim() || undefined,
+          appendAudit(caller, {
+            scope: "GLOBAL",
+            categoryLabel: "Dynamic Masters",
+            settingChanged: `${existing.group} · ${existing.code}`,
+            previousValue: prevState,
+            newValue: `${cleanLabel} (${input.isActive ? "Active" : "Inactive"})`,
+            reason: input.reason?.trim() || undefined,
+          });
+        } else {
+          mutated = {
+            id: `mst_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            orgId: caller.orgId,
+            group: input.group,
+            code: cleanCode,
+            label: cleanLabel,
+            sortOrder: input.sortOrder,
+            isActive: input.isActive,
+          };
+          runtimeMasters.push(mutated);
+
+          appendAudit(caller, {
+            scope: "GLOBAL",
+            categoryLabel: "Dynamic Masters",
+            settingChanged: `Added ${mutated.group} · ${mutated.code}`,
+            previousValue: "None",
+            newValue: `${mutated.label} (${mutated.isActive ? "Active" : "Inactive"})`,
+            reason: input.reason?.trim() || undefined,
+          });
+        }
+
+        persistRuntimeSettings();
+        return cloneData(mutated);
       });
-    } else {
-      saved = {
-        id: `mst_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        orgId: "org_sunrise_01",
-        group: input.group,
-        code: cleanCode,
-        label: cleanLabel,
-        sortOrder: input.sortOrder,
-        isActive: input.isActive,
+
+      masterMutationsCache.set(
+        caller,
+        "saveDynamicMasterOption",
+        caller.orgId,
+        input.idempotencyKey,
+        saved,
+      );
+
+      return buildSuccess(saved, { orgId: caller.orgId });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to persist Dynamic Master value; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
       };
-      runtimeMasters.push(saved);
-
-      appendAudit({
-        scope: "GLOBAL",
-        categoryLabel: "Dynamic Masters",
-        settingChanged: `Added ${saved.group} · ${saved.code}`,
-        previousValue: "None",
-        newValue: `${saved.label} (${saved.isActive ? "Active" : "Inactive"})`,
-        reason: input.reason?.trim() || undefined,
-      });
     }
-
-    persistRuntimeSettings();
-    if (input.idempotencyKey) {
-      processedMasterMutations.set(input.idempotencyKey, cloneData(saved));
-    }
-
-    return buildSuccess(saved);
   }
 
   async deleteDynamicMasterOption(
     input: DeleteDynamicMasterOptionInput,
   ): Promise<ApiResponse<{ deletedId: string }>> {
     hydrateRuntimeStore();
+    const auth = requireOwnerOrStaffAccess({
+      requiredPermission: "org.manage",
+      allowedRoles: ["ORG_OWNER", "ORG_ADMIN"],
+    });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
+    const { caller } = auth.data;
     const idx = runtimeMasters.findIndex((m) => m.id === input.masterId);
     if (idx === -1) {
       return {
@@ -762,7 +1099,18 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const target = runtimeMasters[idx];
-    const refs = computeMasterReferences(target);
+    const orgCheck = assertSameOrg(caller, target.orgId, "dynamic master");
+    if (!orgCheck.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(orgCheck.status, {
+          message: orgCheck.message,
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
+    const refs = computeMasterReferences(target, caller.orgId);
     if (SEED_MASTER_IDS.has(target.id) || refs.count > 0) {
       return {
         success: false,
@@ -776,17 +1124,40 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    runtimeMasters.splice(idx, 1);
-    appendAudit({
-      scope: "GLOBAL",
-      categoryLabel: "Dynamic Masters",
-      settingChanged: `Deleted unreferenced custom value ${target.group} · ${target.code}`,
-      previousValue: target.label,
-      newValue: "Removed",
-      reason: input.reason?.trim() || undefined,
-    });
+    try {
+      const deletedId = executeWithStoreRollback(
+        captureSettingsSnapshots(),
+        () => {
+          const curIdx = runtimeMasters.findIndex(
+            (m) => m.id === input.masterId && m.orgId === caller.orgId,
+          );
+          if (curIdx === -1) {
+            throw new Error("Master value disappeared before delete.");
+          }
+          runtimeMasters.splice(curIdx, 1);
+          appendAudit(caller, {
+            scope: "GLOBAL",
+            categoryLabel: "Dynamic Masters",
+            settingChanged: `Deleted unreferenced custom value ${target.group} · ${target.code}`,
+            previousValue: target.label,
+            newValue: "Removed",
+            reason: input.reason?.trim() || undefined,
+          });
+          persistRuntimeSettings();
+          return target.id;
+        },
+      );
 
-    persistRuntimeSettings();
-    return buildSuccess({ deletedId: target.id });
+      return buildSuccess({ deletedId }, { orgId: caller.orgId });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to delete Dynamic Master value; changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
   }
 }

@@ -11,7 +11,7 @@ import type {
  * - bk_2001 (Rohan Chatterjee, totalPayable 14,400): PAY-2026-2001 = 7,200 (PART_PAID)
  * Non-booking entries and multi-month historical receipts support reporting period filters cleanly.
  */
-export const MOCK_OWNER_PAYMENTS: OwnerPaymentRecordDto[] = [
+const RAW_SUNRISE_PAYMENTS: Omit<OwnerPaymentRecordDto, "orgId">[] = [
   {
     id: "pay_1001",
     paymentReference: "PAY-2026-1001",
@@ -188,7 +188,13 @@ export const MOCK_OWNER_PAYMENTS: OwnerPaymentRecordDto[] = [
   },
 ];
 
-export const MOCK_OWNER_EXPENSES: OwnerExpenseRecordDto[] = [
+export const MOCK_OWNER_PAYMENTS: OwnerPaymentRecordDto[] =
+  RAW_SUNRISE_PAYMENTS.map((payment) => ({
+    ...payment,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_EXPENSES: Omit<OwnerExpenseRecordDto, "orgId">[] = [
   {
     id: "exp_1001",
     expenseReference: "EXP-2026-1001",
@@ -363,3 +369,9 @@ export const MOCK_OWNER_EXPENSES: OwnerExpenseRecordDto[] = [
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_EXPENSES: OwnerExpenseRecordDto[] =
+  RAW_SUNRISE_EXPENSES.map((expense) => ({
+    ...expense,
+    orgId: "org_sunrise_01",
+  }));

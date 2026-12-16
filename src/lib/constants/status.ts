@@ -29,7 +29,6 @@ const STATUS_MAP: Record<string, StatusPresentation> = {
   NOT_SUBMITTED: { label: "Not submitted", tone: "neutral" },
   SUBMITTED: { label: "Submitted", tone: "info" },
   VERIFIED: { label: "Verified", tone: "success" },
-  EXPIRED: { label: "Expired", tone: "neutral" },
   BALANCE_DUE: { label: "Balance due", tone: "warning" },
   REFUNDABLE_DEPOSIT: { label: "Refundable deposit", tone: "info" },
   MANUAL_REVIEW_REQUIRED: { label: "Manual review required", tone: "warning" },

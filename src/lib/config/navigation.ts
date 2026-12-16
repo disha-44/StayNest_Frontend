@@ -272,6 +272,19 @@ export const STAFF_NAV_ITEMS: PortalNavItem[] = [
   },
 ];
 
+export const PLATFORM_ADMIN_NAV_ITEMS: PortalNavItem[] = [
+  {
+    id: "platform-overview",
+    group: "Platform Control Plane",
+    label: "Platform Overview",
+    shortLabel: "Platform",
+    href: "/platform-admin",
+    icon: "shield",
+    requiredPermission: "platform.manage",
+    isBottomNav: true,
+  },
+];
+
 export function filterNavByPermissions(
   items: PortalNavItem[],
   userPermissions: PermissionCode[],

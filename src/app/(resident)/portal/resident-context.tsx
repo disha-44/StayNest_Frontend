@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { usePathname } from "next/navigation";
 import { authService, type UserSessionDto } from "@/modules/auth";
 import {
   residentPortalService,
@@ -24,6 +25,7 @@ export function ResidentPortalProvider({
 }: {
   children: React.ReactNode;
 }) {
+  const pathname = usePathname();
   const [session, setSession] = React.useState<UserSessionDto | null>(null);
   const [dashboard, setDashboard] = React.useState<ResidentDashboardDto | null>(
     null,
@@ -40,12 +42,16 @@ export function ResidentPortalProvider({
       residentPortalService.getDashboard(),
     ]);
 
-    if (sessionRes.success) {
-      setSession(sessionRes.data);
-    } else {
+    if (!sessionRes.success) {
       setSession(null);
+      setDashboard(null);
+      setErrorMessage(sessionRes.error.message);
+      setRequestId(sessionRes.requestId);
+      setIsLoading(false);
+      return;
     }
 
+    setSession(sessionRes.data);
     if (dashRes.success) {
       setDashboard(dashRes.data);
       setErrorMessage(null);
@@ -67,7 +73,16 @@ export function ResidentPortalProvider({
       ]);
       if (!active) return;
 
-      setSession(sessionRes.success ? sessionRes.data : null);
+      if (!sessionRes.success) {
+        setSession(null);
+        setDashboard(null);
+        setErrorMessage(sessionRes.error.message);
+        setRequestId(sessionRes.requestId);
+        setIsLoading(false);
+        return;
+      }
+
+      setSession(sessionRes.data);
       if (dashRes.success) {
         setDashboard(dashRes.data);
         setErrorMessage(null);
@@ -83,7 +98,7 @@ export function ResidentPortalProvider({
     return () => {
       active = false;
     };
-  }, []);
+  }, [pathname]);
 
   const value = React.useMemo<ResidentPortalContextValue>(
     () => ({

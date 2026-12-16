@@ -1,3 +1,4 @@
+import type { EntityId } from "@/types/common";
 import type {
   OwnerGeneralPreferencesDto,
   OwnerNotificationPreferencesDto,
@@ -53,23 +54,65 @@ export const MOCK_PROPERTY_SETTINGS: OwnerPropertySettingsDto[] = [
     updatedBy: "Vikram Chatterjee (Owner · Demo)",
     isDemoMock: true,
   },
+  {
+    propertyId: "prop_metro_01",
+    propertyCode: "MN-HSR-01",
+    slug: "metro-nest-suites-hsr",
+    orgId: "org_metro_02",
+    name: "Metro Nest Suites",
+    propertyTypeCode: "COLIVING",
+    accommodationType: "CO_LIVING",
+    locality: "HSR Layout Sector 2",
+    city: "Bengaluru",
+    addressLine: "42, 27th Main Road, HSR Layout Sector 2, Bengaluru 560102",
+    contactPhone: "9845011223",
+    contactEmail: "desk.hsr@metronest.example",
+    shortDescription:
+      "Private & twin co-living suites with workspace lounge and self-catered pantry.",
+    operatingStatus: "ACTIVE",
+    published: false,
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Anirban Sen (Owner · Demo)",
+    isDemoMock: true,
+  },
 ];
 
-export const MOCK_GENERAL_PREFERENCES: OwnerGeneralPreferencesDto = {
-  orgId: "org_sunrise_01",
-  defaultReportPeriod: "THIS_MONTH",
-  dateFormat: "DD MMM YYYY",
-  currencyDisplay: "INR_SYMBOL",
-  defaultTablePageSize: 5,
-  compactTables: false,
-  showDemoBadges: true,
-  updatedAtIso: "2026-12-01T09:00:00.000Z",
-  updatedBy: "Vikram Chatterjee (Owner · Demo)",
-  isDemoMock: true,
+export const MOCK_GENERAL_PREFERENCES_BY_ORG: Record<
+  EntityId,
+  OwnerGeneralPreferencesDto
+> = {
+  org_sunrise_01: {
+    orgId: "org_sunrise_01",
+    defaultReportPeriod: "THIS_MONTH",
+    dateFormat: "DD MMM YYYY",
+    currencyDisplay: "INR_SYMBOL",
+    defaultTablePageSize: 5,
+    compactTables: false,
+    showDemoBadges: true,
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Vikram Chatterjee (Owner · Demo)",
+    isDemoMock: true,
+  },
+  org_metro_02: {
+    orgId: "org_metro_02",
+    defaultReportPeriod: "THIS_MONTH",
+    dateFormat: "YYYY-MM-DD",
+    currencyDisplay: "INR_SYMBOL",
+    defaultTablePageSize: 10,
+    compactTables: true,
+    showDemoBadges: true,
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Anirban Sen (Owner · Demo)",
+    isDemoMock: true,
+  },
 };
+
+export const MOCK_GENERAL_PREFERENCES: OwnerGeneralPreferencesDto =
+  MOCK_GENERAL_PREFERENCES_BY_ORG.org_sunrise_01;
 
 export const MOCK_OPERATIONAL_SETTINGS: OwnerOperationalSettingsDto[] = [
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_saltlake_01",
     mealsServiceEnabled: true,
     mealPolicyNote:
@@ -84,6 +127,7 @@ export const MOCK_OPERATIONAL_SETTINGS: OwnerOperationalSettingsDto[] = [
     isDemoMock: true,
   },
   {
+    orgId: "org_sunrise_01",
     propertyId: "prop_newtown_02",
     mealsServiceEnabled: true,
     mealPolicyNote:
@@ -97,25 +141,62 @@ export const MOCK_OPERATIONAL_SETTINGS: OwnerOperationalSettingsDto[] = [
     updatedBy: "Vikram Chatterjee (Owner · Demo)",
     isDemoMock: true,
   },
+  {
+    orgId: "org_metro_02",
+    propertyId: "prop_metro_01",
+    mealsServiceEnabled: false,
+    mealPolicyNote:
+      "Self-catered urban co-living suites with shared kitchenette and microwave lounge.",
+    defaultBillingDay: 1,
+    defaultNoticePeriodDays: 30,
+    requireNoticeBeforeCheckout: true,
+    allowPublicVisitRequests: false,
+    serviceRequestSlaDays: 2,
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Anirban Sen (Owner · Demo)",
+    isDemoMock: true,
+  },
 ];
 
-export const MOCK_NOTIFICATION_PREFERENCES: OwnerNotificationPreferencesDto = {
-  orgId: "org_sunrise_01",
-  bookingAlerts: true,
-  paymentAlerts: true,
-  serviceRequestAlerts: true,
-  lowStockAlerts: true,
-  mealAlerts: false,
-  deliveryModeLabel:
-    "Demo session preference only — email, SMS, and WhatsApp gateways are not connected in Phase 03.",
-  updatedAtIso: "2026-12-01T09:00:00.000Z",
-  updatedBy: "Vikram Chatterjee (Owner · Demo)",
-  isDemoMock: true,
+export const MOCK_NOTIFICATION_PREFERENCES_BY_ORG: Record<
+  EntityId,
+  OwnerNotificationPreferencesDto
+> = {
+  org_sunrise_01: {
+    orgId: "org_sunrise_01",
+    bookingAlerts: true,
+    paymentAlerts: true,
+    serviceRequestAlerts: true,
+    lowStockAlerts: true,
+    mealAlerts: false,
+    deliveryModeLabel:
+      "Demo session preference only — email, SMS, and WhatsApp gateways are not connected in Phase 03.",
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Vikram Chatterjee (Owner · Demo)",
+    isDemoMock: true,
+  },
+  org_metro_02: {
+    orgId: "org_metro_02",
+    bookingAlerts: true,
+    paymentAlerts: true,
+    serviceRequestAlerts: true,
+    lowStockAlerts: false,
+    mealAlerts: false,
+    deliveryModeLabel:
+      "Demo session preference only — email, SMS, and WhatsApp gateways are not connected in Phase 03.",
+    updatedAtIso: "2026-12-01T09:00:00.000Z",
+    updatedBy: "Anirban Sen (Owner · Demo)",
+    isDemoMock: true,
+  },
 };
+
+export const MOCK_NOTIFICATION_PREFERENCES: OwnerNotificationPreferencesDto =
+  MOCK_NOTIFICATION_PREFERENCES_BY_ORG.org_sunrise_01;
 
 export const MOCK_SETTINGS_AUDIT_LOG: OwnerSettingsAuditEntryDto[] = [
   {
     id: "set_aud_1001",
+    orgId: "org_sunrise_01",
     scope: "PROPERTY",
     propertyId: "prop_saltlake_01",
     propertyCode: "SN-SLK-01",

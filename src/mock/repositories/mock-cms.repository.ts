@@ -8,10 +8,11 @@ import {
 import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
 import {
+  DEFAULT_DEMO_ORG_ID,
+  getCmsHomepageForOrg,
   hydrateRuntimeStore,
   persistRuntimeCms,
   runtimeCmsAuditLog,
-  runtimeCmsHomepage,
   runtimeCmsProperties,
   runtimeOperationalSettings,
   runtimeProperties,
@@ -105,14 +106,24 @@ function shouldSimulateFailure(flag?: boolean): boolean {
 }
 
 function appendCmsAudit(
-  entry: Omit<CmsAuditEntryDto, "id" | "timestampIso" | "actorLabel" | "isDemoMock">,
+  entry: Omit<
+    CmsAuditEntryDto,
+    "id" | "orgId" | "timestampIso" | "actorLabel" | "isDemoMock"
+  > & { orgId?: string },
 ): void {
+  const resolvedOrgId =
+    entry.orgId ??
+    (entry.propertyId
+      ? runtimeProperties.find((p) => p.id === entry.propertyId)?.orgId
+      : undefined) ??
+    DEFAULT_DEMO_ORG_ID;
   runtimeCmsAuditLog.unshift({
     id: generateRequestId("CMSAUD"),
     timestampIso: new Date().toISOString(),
     actorLabel: OWNER_ACTOR,
     isDemoMock: true,
     ...entry,
+    orgId: resolvedOrgId,
   });
   if (runtimeCmsAuditLog.length > 40) {
     runtimeCmsAuditLog.length = 40;
@@ -217,9 +228,11 @@ function buildWorkspaceSnapshot(propertyId: string): OwnerCmsWorkspaceDto | null
     (o) => o.propertyId === propertyId,
   );
 
+  const homepageRecord = getCmsHomepageForOrg(property.orgId);
+
   return {
     property: cloneData(property),
-    homepage: cloneData(runtimeCmsHomepage),
+    homepage: cloneData(homepageRecord),
     propertyCms: cloneData(propertyCms),
     availableAmenities: cloneData(
       MOCK_PUBLIC_AMENITIES.filter((a) => a.isActive).sort(
@@ -228,10 +241,12 @@ function buildWorkspaceSnapshot(propertyId: string): OwnerCmsWorkspaceDto | null
     ),
     approvedLibraryAssets: cloneData([...APPROVED_PUBLIC_IMAGE_ASSETS]),
     operationalMealServiceEnabled: opSettings?.mealsServiceEnabled ?? true,
-    readinessChecks: computeReadinessChecks(propertyCms, runtimeCmsHomepage),
+    readinessChecks: computeReadinessChecks(propertyCms, homepageRecord),
     auditHistory: cloneData(
       runtimeCmsAuditLog.filter(
-        (entry) => !entry.propertyId || entry.propertyId === propertyId,
+        (entry) =>
+          entry.orgId === property.orgId &&
+          (!entry.propertyId || entry.propertyId === propertyId),
       ),
     ),
   };
@@ -333,21 +348,28 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please correct highlighted homepage fields.", fieldErrors);
     }
 
-    runtimeCmsHomepage.draft = cloneData(homepage);
+    const orgId =
+      (input.propertyId
+        ? runtimeProperties.find((p) => p.id === input.propertyId)?.orgId
+        : undefined) ?? DEFAULT_DEMO_ORG_ID;
+    const homepageRecord = getCmsHomepageForOrg(orgId);
+
+    homepageRecord.draft = cloneData(homepage);
     if (input.seoMetaTitle !== undefined) {
-      runtimeCmsHomepage.seoDraft.metaTitle = input.seoMetaTitle.trim();
+      homepageRecord.seoDraft.metaTitle = input.seoMetaTitle.trim();
     }
     if (input.seoMetaDescription !== undefined) {
-      runtimeCmsHomepage.seoDraft.metaDescription = input.seoMetaDescription.trim();
+      homepageRecord.seoDraft.metaDescription = input.seoMetaDescription.trim();
     }
     if (input.seoOgImageSrc !== undefined) {
-      runtimeCmsHomepage.seoDraft.ogImageSrc = input.seoOgImageSrc.trim();
+      homepageRecord.seoDraft.ogImageSrc = input.seoOgImageSrc.trim();
     }
-    runtimeCmsHomepage.hasUnpublishedDraftChanges = true;
-    runtimeCmsHomepage.lastSavedAtIso = new Date().toISOString();
-    runtimeCmsHomepage.updatedBy = OWNER_ACTOR;
+    homepageRecord.hasUnpublishedDraftChanges = true;
+    homepageRecord.lastSavedAtIso = new Date().toISOString();
+    homepageRecord.updatedBy = OWNER_ACTOR;
 
     appendCmsAudit({
+      orgId,
       propertyId: input.propertyId,
       scope: "HOMEPAGE",
       action: "SAVE_DRAFT",
@@ -355,7 +377,7 @@ export class MockCmsRepository implements ICmsRepository {
     });
     persistRuntimeCms();
 
-    const snapshot = cloneData(runtimeCmsHomepage);
+    const snapshot = cloneData(homepageRecord);
     if (input.idempotencyKey) {
       processedHomepageMutations.set(input.idempotencyKey, snapshot);
     }
@@ -949,8 +971,9 @@ export class MockCmsRepository implements ICmsRepository {
     const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
     if (!record) return buildError(404, "Property CMS record not found.");
 
+    const homepageRecord = getCmsHomepageForOrg(record.orgId);
     const scope = input.scope ?? "ALL";
-    const readiness = computeReadinessChecks(record, runtimeCmsHomepage);
+    const readiness = computeReadinessChecks(record, homepageRecord);
     const failedRequired = readiness.filter((item) => {
       if (scope === "HOMEPAGE") return item.id === "ready_hero";
       if (scope === "PROPERTY") return item.id !== "ready_hero";
@@ -967,12 +990,12 @@ export class MockCmsRepository implements ICmsRepository {
     const now = new Date().toISOString();
 
     if (scope === "HOMEPAGE" || scope === "ALL") {
-      runtimeCmsHomepage.published = cloneData(runtimeCmsHomepage.draft);
-      runtimeCmsHomepage.seoPublished = cloneData(runtimeCmsHomepage.seoDraft);
-      runtimeCmsHomepage.publicationStatus = "PUBLISHED";
-      runtimeCmsHomepage.hasUnpublishedDraftChanges = false;
-      runtimeCmsHomepage.lastPublishedAtIso = now;
-      runtimeCmsHomepage.updatedBy = OWNER_ACTOR;
+      homepageRecord.published = cloneData(homepageRecord.draft);
+      homepageRecord.seoPublished = cloneData(homepageRecord.seoDraft);
+      homepageRecord.publicationStatus = "PUBLISHED";
+      homepageRecord.hasUnpublishedDraftChanges = false;
+      homepageRecord.lastPublishedAtIso = now;
+      homepageRecord.updatedBy = OWNER_ACTOR;
     }
 
     if (scope === "PROPERTY" || scope === "ALL") {
@@ -1047,11 +1070,12 @@ export class MockCmsRepository implements ICmsRepository {
     const scope = input.scope ?? "ALL";
     const now = new Date().toISOString();
 
+    const homepageRecord = getCmsHomepageForOrg(record.orgId);
     if (scope === "HOMEPAGE" || scope === "ALL") {
-      runtimeCmsHomepage.draft = cloneData(runtimeCmsHomepage.published);
-      runtimeCmsHomepage.seoDraft = cloneData(runtimeCmsHomepage.seoPublished);
-      runtimeCmsHomepage.hasUnpublishedDraftChanges = false;
-      runtimeCmsHomepage.lastSavedAtIso = now;
+      homepageRecord.draft = cloneData(homepageRecord.published);
+      homepageRecord.seoDraft = cloneData(homepageRecord.seoPublished);
+      homepageRecord.hasUnpublishedDraftChanges = false;
+      homepageRecord.lastSavedAtIso = now;
     }
 
     if ((scope === "PROPERTY" || scope === "ALL") && record.published) {

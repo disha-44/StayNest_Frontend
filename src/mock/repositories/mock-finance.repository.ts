@@ -58,8 +58,11 @@ function buildSuccess<T>(
   };
 }
 
-function getMastersByGroup(group: string): DynamicMasterOptionDto[] {
-  return runtimeMasters.filter((m) => m.group === group && m.isActive).sort(
+function getMastersByGroup(
+  group: string,
+  orgId = "org_sunrise_01",
+): DynamicMasterOptionDto[] {
+  return runtimeMasters.filter((m) => m.orgId === orgId && m.group === group && m.isActive).sort(
     (a, b) => a.sortOrder - b.sortOrder,
   );
 }
@@ -144,6 +147,7 @@ function buildBookingObligation(
   return {
     bookingId: booking.id,
     bookingReference: booking.bookingReference,
+    orgId: booking.orgId,
     propertyId: booking.propertyId,
     propertyName: booking.propertyName,
     guestName: booking.guestName,
@@ -663,6 +667,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     const createdPayment: OwnerPaymentRecordDto = {
       id: `pay_${Date.now().toString(36)}_${runtimePayments.length + 1}`,
       paymentReference: generatePaymentRef(),
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -879,6 +884,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     const created: OwnerExpenseRecordDto = {
       id: `exp_${Date.now().toString(36)}_${runtimeExpenses.length + 1}`,
       expenseReference: generateExpenseRef(),
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,

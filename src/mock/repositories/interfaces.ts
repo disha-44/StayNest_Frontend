@@ -16,6 +16,7 @@ import type {
   CreateOwnerServiceRequestInput,
   CreateResidentServiceRequestInput,
   DeleteDynamicMasterOptionInput,
+  DemoSessionAccountDto,
   DiscardCmsDraftInput,
   DynamicMasterCategorySummaryDto,
   DynamicMasterOptionDto,
@@ -50,6 +51,9 @@ import type {
   OwnerOnboardingListResultDto,
   OwnerOnboardingSummaryItemDto,
   OwnerOperationalSettingsDto,
+  OwnerRenewalFilterStatus,
+  OwnerRenewalListResultDto,
+  OwnerRenewalRequestViewDto,
   OwnerPaymentRecordDto,
   OwnerPhysicalRoomDto,
   OwnerPropertyMealConfigDto,
@@ -93,11 +97,13 @@ import type {
   ResidentPaymentsWorkspaceDto,
   ResidentPortalSummaryDto,
   ResidentProfileDto,
+  ResidentRenewalRequestDto,
   ResidentServiceRequestDto,
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
   ReviewOwnerMealRequestInput,
   ReviewOwnerMoveOutRequestInput,
+  ReviewOwnerRenewalInput,
   RoomCatalogItemDto,
   SaveCmsAmenitiesDraftInput,
   SaveCmsGalleryAssetInput,
@@ -122,6 +128,7 @@ import type {
   SetCmsGalleryCoverInput,
   StaffPortalSummaryDto,
   SubmitResidentMealRequestInput,
+  SubmitResidentRenewalInput,
   TransitionBookingStatusInput,
   TransitionMealSubscriptionInput,
   TransitionResidentStatusInput,
@@ -278,6 +285,20 @@ export interface IResidentRepository {
   completeOnboardingCheckIn(
     input: CompleteOnboardingCheckInInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>>;
+  listOwnerRenewals(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRenewalFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerRenewalListResultDto>>;
+  getOwnerRenewalById(
+    propertyId: string,
+    renewalId: string,
+  ): Promise<ApiResponse<OwnerRenewalRequestViewDto>>;
+  reviewResidentRenewal(
+    input: ReviewOwnerRenewalInput,
+  ): Promise<ApiResponse<OwnerRenewalRequestViewDto>>;
 }
 
 export interface IStaffRepository {
@@ -482,7 +503,14 @@ export interface ICmsRepository {
 }
 
 export interface IAuthSessionRepository {
-  getDemoSession(portal: "owner" | "resident" | "staff"): Promise<ApiResponse<UserSessionDto>>;
+  getDemoSession(
+    portal: "owner" | "resident" | "staff" | "platform-admin",
+    options?: { pathname?: string; propertyId?: string },
+  ): Promise<ApiResponse<UserSessionDto>>;
+  getActiveDemoSession(): Promise<ApiResponse<UserSessionDto>>;
+  listDemoAccounts(): Promise<ApiResponse<DemoSessionAccountDto[]>>;
+  switchDemoAccount(accountId: string): Promise<ApiResponse<UserSessionDto>>;
+  clearDemoSession(): Promise<ApiResponse<{ cleared: true }>>;
   listDemoResidentAccounts(): Promise<ApiResponse<ResidentDemoAccountDto[]>>;
   switchDemoResidentSession(residentId: string): Promise<ApiResponse<UserSessionDto>>;
   clearDemoResidentSession(): Promise<ApiResponse<{ cleared: true }>>;
@@ -497,6 +525,12 @@ export interface IResidentPortalRepository {
   cancelPendingMoveOutRequest(
     requestId: string,
   ): Promise<ApiResponse<ResidentMoveOutRequestDto>>;
+  submitRenewalRequest(
+    input: SubmitResidentRenewalInput,
+  ): Promise<ApiResponse<ResidentRenewalRequestDto>>;
+  cancelPendingRenewalRequest(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentRenewalRequestDto>>;
   getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>>;
   getServiceRequestsWorkspace(): Promise<ApiResponse<ResidentServiceRequestsWorkspaceDto>>;
   getServiceRequestById(

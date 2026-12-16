@@ -1,6 +1,6 @@
 import type { OwnerBookingDto, OwnerPublicInquiryDto } from "@/types/entities";
 
-export const MOCK_OWNER_PUBLIC_INQUIRIES: OwnerPublicInquiryDto[] = [
+const RAW_SUNRISE_PUBLIC_INQUIRIES: Omit<OwnerPublicInquiryDto, "orgId">[] = [
   {
     id: "inq_demo_101",
     inquiryReferenceId: "INQ-DEMO-101",
@@ -77,7 +77,13 @@ export const MOCK_OWNER_PUBLIC_INQUIRIES: OwnerPublicInquiryDto[] = [
   },
 ];
 
-export const MOCK_OWNER_BOOKINGS: OwnerBookingDto[] = [
+export const MOCK_OWNER_PUBLIC_INQUIRIES: OwnerPublicInquiryDto[] =
+  RAW_SUNRISE_PUBLIC_INQUIRIES.map((inq) => ({
+    ...inq,
+    orgId: "org_sunrise_01",
+  }));
+
+const RAW_SUNRISE_BOOKINGS: Omit<OwnerBookingDto, "orgId">[] = [
   {
     id: "bk_1001",
     bookingReference: "BK-2026-1001",
@@ -395,3 +401,10 @@ export const MOCK_OWNER_BOOKINGS: OwnerBookingDto[] = [
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_BOOKINGS: OwnerBookingDto[] = RAW_SUNRISE_BOOKINGS.map(
+  (booking) => ({
+    ...booking,
+    orgId: "org_sunrise_01",
+  }),
+);

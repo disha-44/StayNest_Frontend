@@ -628,6 +628,7 @@ export class MockBookingRepository implements IBookingRepository {
     const newBooking: OwnerBookingDto = {
       id: bookingId,
       bookingReference,
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,

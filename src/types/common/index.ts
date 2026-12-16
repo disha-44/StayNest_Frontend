@@ -4,10 +4,18 @@ export type ISODateString = string;
 
 export type CurrencyCode = "INR";
 
-export type PortalKind = "public" | "auth" | "owner" | "resident" | "staff";
+export type PortalKind =
+  | "public"
+  | "auth"
+  | "owner"
+  | "resident"
+  | "staff"
+  | "platform-admin";
 
 export type RoleCode =
+  | "PLATFORM_SUPER_ADMIN"
   | "ORG_OWNER"
+  | "ORG_ADMIN"
   | "PROPERTY_MANAGER"
   | "RECEPTIONIST"
   | "ACCOUNTANT"
@@ -19,6 +27,8 @@ export type RoleCode =
   | "GUEST";
 
 export type PermissionCode =
+  | "platform.manage"
+  | "org.manage"
   | "property.manage"
   | "room.publish"
   | "booking.create"

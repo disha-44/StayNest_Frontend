@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   Bell,
   Building2,
@@ -39,6 +39,7 @@ import {
 } from "@/components/ui/select";
 import type { PortalNavItem } from "@/lib/config/navigation";
 import { cn } from "@/lib/utils/cn";
+import { authService } from "@/modules/auth";
 import type {
   PropertySummaryDto,
   UserSessionDto,
@@ -73,7 +74,13 @@ export function PortalShell({
   children,
 }: PortalShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
+
+  const handleSignOut = React.useCallback(async () => {
+    await authService.clearDemoSession();
+    router.push("/login");
+  }, [router]);
 
   const groupedNav = React.useMemo(() => {
     const groups: { name: string; items: PortalNavItem[] }[] = [];
@@ -333,7 +340,12 @@ export function PortalShell({
                 <DropdownMenuContent align="end" className="w-60">
                   <DropdownMenuLabel>{session?.displayName ?? "StayNest User"}</DropdownMenuLabel>
                   <div className="px-3 pb-2 text-xs text-muted-foreground">
-                    <p className="truncate">{session?.email ?? "Loading profile…"}</p>
+                    <p className="truncate">{session?.email ?? "No active session"}</p>
+                    {session?.orgName && (
+                      <p className="mt-0.5 truncate text-[11px] font-medium text-foreground">
+                        {session.orgName}
+                      </p>
+                    )}
                     {session?.role && (
                       <p className="mt-1 text-[10px] font-bold uppercase tracking-wider text-primary">
                         {session.role.replaceAll("_", " ")} · Demo profile
@@ -351,10 +363,15 @@ export function PortalShell({
                   </DropdownMenuItem>
                   <DropdownMenuItem asChild>
                     <Link href="/login">
-                      <LogOut className="h-4 w-4" aria-hidden="true" />
-                      Switch portal / Sign in
+                      Switch demo account
                     </Link>
                   </DropdownMenuItem>
+                  {session && (
+                    <DropdownMenuItem onSelect={() => void handleSignOut()}>
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      Sign out
+                    </DropdownMenuItem>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>

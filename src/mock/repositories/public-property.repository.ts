@@ -8,6 +8,7 @@ import {
   hydrateRuntimeStore,
   persistRuntimeInquiries,
   runtimeCmsProperties,
+  runtimeProperties,
   runtimePublicInquiries,
 } from "@/mock/repositories/booking-inventory-store";
 import {
@@ -564,15 +565,24 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
       }));
 
     const accommodationTypes = MOCK_MASTERS.filter(
-      (m) => m.group === "ACCOMMODATION_TYPE" && m.isActive,
+      (m) =>
+        m.orgId === "org_sunrise_01" &&
+        m.group === "ACCOMMODATION_TYPE" &&
+        m.isActive,
     ).sort((a, b) => a.sortOrder - b.sortOrder);
 
     const sharingTypes = MOCK_MASTERS.filter(
-      (m) => m.group === "ROOM_CATEGORY" && m.isActive,
+      (m) =>
+        m.orgId === "org_sunrise_01" &&
+        m.group === "ROOM_CATEGORY" &&
+        m.isActive,
     ).sort((a, b) => a.sortOrder - b.sortOrder);
 
     const coolingTypes = MOCK_MASTERS.filter(
-      (m) => m.group === "COOLING_TYPE" && m.isActive,
+      (m) =>
+        m.orgId === "org_sunrise_01" &&
+        m.group === "COOLING_TYPE" &&
+        m.isActive,
     ).sort((a, b) => a.sortOrder - b.sortOrder);
 
     const amenities = MOCK_PUBLIC_AMENITIES.filter((a) => a.isActive).sort(
@@ -685,25 +695,29 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
 
       if (matchedProperty) {
         hydrateRuntimeStore();
-        runtimePublicInquiries.unshift({
-          id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-          inquiryReferenceId: receipt.inquiryReferenceId,
-          mode: payload.mode,
-          modeLabel: copy.typeLabel,
-          propertyId: matchedProperty.id,
-          propertySlug: matchedProperty.slug,
-          propertyName: matchedProperty.name,
-          roomCategoryId: payload.roomCategoryId,
-          roomCategoryName: receipt.roomCategoryName,
-          fullName: payload.fullName.trim(),
-          phone: payload.phone.trim(),
-          preferredMoveInDate: receipt.preferredDate,
-          notes: payload.notes?.trim() || undefined,
-          conversionStatus: "NEW",
-          createdAtIso: receipt.receivedAtIso,
-          isDemoMock: true,
-        });
-        persistRuntimeInquiries();
+        const erpProperty = runtimeProperties.find((p) => p.id === matchedProperty.id);
+        if (erpProperty) {
+          runtimePublicInquiries.unshift({
+            id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            inquiryReferenceId: receipt.inquiryReferenceId,
+            orgId: erpProperty.orgId,
+            mode: payload.mode,
+            modeLabel: copy.typeLabel,
+            propertyId: matchedProperty.id,
+            propertySlug: matchedProperty.slug,
+            propertyName: matchedProperty.name,
+            roomCategoryId: payload.roomCategoryId,
+            roomCategoryName: receipt.roomCategoryName,
+            fullName: payload.fullName.trim(),
+            phone: payload.phone.trim(),
+            preferredMoveInDate: receipt.preferredDate,
+            notes: payload.notes?.trim() || undefined,
+            conversionStatus: "NEW",
+            createdAtIso: receipt.receivedAtIso,
+            isDemoMock: true,
+          });
+          persistRuntimeInquiries();
+        }
       }
 
       if (dedupeKey) {

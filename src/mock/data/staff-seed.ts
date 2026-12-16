@@ -5,7 +5,7 @@ import type { OwnerStaffMemberDto } from "@/types/entities";
  * Kept intentionally separate from user authentication accounts (`MOCK_SESSIONS`).
  * Staff personal details must NEVER be returned on public pages or public DTOs.
  */
-export const MOCK_OWNER_STAFF: OwnerStaffMemberDto[] = [
+const RAW_SUNRISE_STAFF: Omit<OwnerStaffMemberDto, "orgId">[] = [
   {
     id: "stf_1001",
     staffReference: "STF-2026-1001",
@@ -148,6 +148,35 @@ export const MOCK_OWNER_STAFF: OwnerStaffMemberDto[] = [
     activityLog: [],
     createdAtIso: "2025-06-12T09:00:00.000Z",
     updatedAtIso: "2026-12-11T07:30:00.000Z",
+    isDemoMock: true,
+  },
+];
+
+export const MOCK_OWNER_STAFF: OwnerStaffMemberDto[] = [
+  ...RAW_SUNRISE_STAFF.map((member) => ({
+    ...member,
+    orgId: "org_sunrise_01",
+  })),
+  {
+    id: "stf_metro_01",
+    staffReference: "STF-2026-3001",
+    orgId: "org_metro_02",
+    propertyId: "prop_metro_01",
+    propertyName: "Metro Nest Suites",
+    propertyCode: "MN-HSR-01",
+    fullName: "Rituparna Das",
+    phone: "9845022334",
+    email: "rituparna@metronest.example",
+    roleCode: "PROPERTY_MANAGER",
+    roleLabel: "Property Manager",
+    jobTitle: "Property Manager",
+    responsibilities:
+      "Site operations, check-ins, and tenant support for Metro Nest Suites.",
+    joiningDate: "2026-01-10",
+    employmentStatus: "ACTIVE",
+    activityLog: [],
+    createdAtIso: "2026-01-10T09:00:00.000Z",
+    updatedAtIso: "2026-12-01T10:00:00.000Z",
     isDemoMock: true,
   },
 ];

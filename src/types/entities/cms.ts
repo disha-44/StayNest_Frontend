@@ -123,6 +123,7 @@ export interface CmsPropertySnapshotDto {
 }
 
 export interface CmsPropertyContentRecordDto {
+  orgId: EntityId;
   propertyId: EntityId;
   propertyCode: string;
   slug: string;
@@ -136,6 +137,7 @@ export interface CmsPropertyContentRecordDto {
 }
 
 export interface CmsHomepageContentRecordDto {
+  orgId: EntityId;
   publicationStatus: CmsPublicationStatus;
   hasUnpublishedDraftChanges: boolean;
   draft: PublicHomepageContentDto;
@@ -157,6 +159,7 @@ export interface CmsHomepageContentRecordDto {
 
 export interface CmsAuditEntryDto {
   id: string;
+  orgId: EntityId;
   propertyId?: EntityId;
   scope: "HOMEPAGE" | "PROPERTY" | "ROOM_CATEGORY" | "GALLERY" | "SEO" | "PUBLICATION";
   action: "SAVE_DRAFT" | "PUBLISH" | "UNPUBLISH" | "DISCARD_DRAFT" | "GALLERY_UPDATE";

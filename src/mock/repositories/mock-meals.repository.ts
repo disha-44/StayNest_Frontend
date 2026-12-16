@@ -21,6 +21,7 @@ import {
   runtimeMealPlans,
   runtimeMealSchedules,
   runtimeMealSubscriptions,
+  runtimeProperties,
   runtimePropertyMealConfigs,
   runtimeResidentMealRequests,
   runtimeResidents,
@@ -83,9 +84,11 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveMealSlotMasters(): DynamicMasterOptionDto[] {
+function getActiveMealSlotMasters(
+  orgId = "org_sunrise_01",
+): DynamicMasterOptionDto[] {
   return runtimeMasters.filter(
-    (m) => m.group === "MEAL_SLOT" && m.isActive,
+    (m) => m.orgId === orgId && m.group === "MEAL_SLOT" && m.isActive,
   ).sort((a, b) => a.sortOrder - b.sortOrder);
 }
 
@@ -120,7 +123,11 @@ function resolvePropertyMealConfig(
     (c) => c.propertyId === propertyId,
   );
   if (existing) return existing;
+  const orgId =
+    runtimeProperties.find((p) => p.id === propertyId)?.orgId ??
+    "org_sunrise_01";
   return {
+    orgId,
     propertyId,
     mealsServiceEnabled: false,
     mealPolicyNote: "No meal service configured for this property.",
@@ -329,11 +336,13 @@ export class MockMealsRepository implements IMealsRepository {
     }
 
     const nowIso = new Date().toISOString();
-    let cfg = runtimePropertyMealConfigs.find(
+    const existingCfg = runtimePropertyMealConfigs.find(
       (c) => c.propertyId === property.id,
     );
-    if (!cfg) {
-      cfg = {
+    let savedCfg: OwnerPropertyMealConfigDto;
+    if (!existingCfg) {
+      savedCfg = {
+        orgId: property.orgId,
         propertyId: property.id,
         mealsServiceEnabled: input.mealsServiceEnabled,
         mealPolicyNote: input.mealPolicyNote.trim(),
@@ -341,17 +350,19 @@ export class MockMealsRepository implements IMealsRepository {
         updatedBy: OWNER_ACTOR,
         isDemoMock: true,
       };
-      runtimePropertyMealConfigs.push(cfg);
+      runtimePropertyMealConfigs.push(savedCfg);
     } else {
-      cfg.mealsServiceEnabled = input.mealsServiceEnabled;
-      cfg.mealPolicyNote =
-        input.mealPolicyNote.trim() || cfg.mealPolicyNote;
-      cfg.updatedAtIso = nowIso;
-      cfg.updatedBy = OWNER_ACTOR;
+      existingCfg.orgId = property.orgId;
+      existingCfg.mealsServiceEnabled = input.mealsServiceEnabled;
+      existingCfg.mealPolicyNote =
+        input.mealPolicyNote.trim() || existingCfg.mealPolicyNote;
+      existingCfg.updatedAtIso = nowIso;
+      existingCfg.updatedBy = OWNER_ACTOR;
+      savedCfg = existingCfg;
     }
 
     persistRuntimeMeals();
-    return buildSuccess(cfg, { propertyId: property.id });
+    return buildSuccess(savedCfg, { propertyId: property.id });
   }
 
   async saveMealScheduleEntry(
@@ -500,6 +511,7 @@ export class MockMealsRepository implements IMealsRepository {
           runtimeMealSchedules.map((s) => s.scheduleReference),
           "MSCH",
         ),
+        orgId: property.orgId,
         propertyId: property.id,
         propertyName: property.name,
         propertyCode: property.code,
@@ -670,6 +682,7 @@ export class MockMealsRepository implements IMealsRepository {
           runtimeMealPlans.map((p) => p.planReference),
           "MLP",
         ),
+        orgId: property.orgId,
         propertyId: property.id,
         propertyName: property.name,
         propertyCode: property.code,
@@ -860,6 +873,7 @@ export class MockMealsRepository implements IMealsRepository {
         runtimeMealSubscriptions.map((s) => s.subscriptionReference),
         "MSUB",
       ),
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       residentId: resident.id,
@@ -1176,6 +1190,7 @@ export class MockMealsRepository implements IMealsRepository {
         runtimeMealAttendance.map((a) => a.attendanceReference),
         "MATT",
       ),
+      orgId: property.orgId,
       propertyId: property.id,
       attendanceDate: input.attendanceDate,
       slotCode: input.slotCode,
@@ -1240,6 +1255,7 @@ export class MockMealsRepository implements IMealsRepository {
       return {
         id: req.id,
         requestReference: req.requestReference,
+        orgId: req.orgId,
         residentId: req.residentId,
         residentReference: req.residentReference,
         residentName: req.residentName,
@@ -1560,6 +1576,7 @@ export class MockMealsRepository implements IMealsRepository {
     const viewDto: OwnerResidentMealRequestViewDto = {
       id: req.id,
       requestReference: req.requestReference,
+      orgId: req.orgId,
       residentId: req.residentId,
       residentReference: req.residentReference,
       residentName: req.residentName,

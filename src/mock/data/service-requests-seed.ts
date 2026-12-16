@@ -5,7 +5,7 @@ import type { OwnerServiceRequestDto } from "@/types/entities";
  * verified properties, residents, rooms, and staff IDs.
  * Resident personal contact fields (phone/email/emergency) are never stored here.
  */
-export const MOCK_OWNER_SERVICE_REQUESTS: OwnerServiceRequestDto[] = [
+const RAW_SUNRISE_SERVICE_REQUESTS: Omit<OwnerServiceRequestDto, "orgId">[] = [
   {
     id: "sr_1001",
     requestReference: "SR-2026-0001",
@@ -433,3 +433,9 @@ export const MOCK_OWNER_SERVICE_REQUESTS: OwnerServiceRequestDto[] = [
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_SERVICE_REQUESTS: OwnerServiceRequestDto[] =
+  RAW_SUNRISE_SERVICE_REQUESTS.map((req) => ({
+    ...req,
+    orgId: "org_sunrise_01",
+  }));

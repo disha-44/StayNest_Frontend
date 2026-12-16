@@ -4,7 +4,7 @@ import type { OwnerResidentDto } from "@/types/entities";
  * Fictional demo resident records strictly for Owner/Admin ERP exploration.
  * Resident personal and emergency contacts must NEVER be exposed on public website routes.
  */
-export const MOCK_OWNER_RESIDENTS: OwnerResidentDto[] = [
+const RAW_SUNRISE_RESIDENTS: Omit<OwnerResidentDto, "orgId">[] = [
   {
     id: "res_1001",
     residentReference: "RES-2026-1001",
@@ -372,3 +372,9 @@ export const MOCK_OWNER_RESIDENTS: OwnerResidentDto[] = [
     isDemoMock: true,
   },
 ];
+
+export const MOCK_OWNER_RESIDENTS: OwnerResidentDto[] =
+  RAW_SUNRISE_RESIDENTS.map((resident) => ({
+    ...resident,
+    orgId: "org_sunrise_01",
+  }));

@@ -4,9 +4,18 @@ import { isServiceRequestUnresolved } from "@/lib/validations/service-request";
 import {
   getPropertyRoomCategoryOptions,
   hydrateRuntimeStore,
+  persistRuntimeActiveSession,
   persistRuntimeResidentSession,
   persistRuntimeRooms,
+  runtimeActiveSessionState,
+  runtimeBookings,
+  runtimeInventoryItems,
   runtimeMasters,
+  runtimeMealSchedules,
+  runtimeMealSubscriptions,
+  runtimeOrgMemberships,
+  runtimeOrganizations,
+  runtimePayments,
   runtimeProperties,
   runtimeResidentSessionState,
   runtimeResidents,
@@ -14,13 +23,25 @@ import {
   runtimeServiceRequests,
 } from "@/mock/repositories/booking-inventory-store";
 import {
+  listOrgScopedMasters,
+} from "@/mock/repositories/repository-utils";
+import {
+  assertPropertyAccess,
+  authorizePortalAccess,
+  canCallerAccessProperty,
+  OPERATIONAL_STAFF_PORTAL_ROLES,
+  requireOwnerOrStaffAccess,
+  requireResidentAccess,
+  resolveCallerContext,
+  toUserSessionDto,
+  type WorkspacePortalTarget,
+} from "@/mock/repositories/tenant-context";
+import {
   MOCK_DYNAMIC_MASTER_CATEGORIES,
   MOCK_MASTERS,
+  MOCK_PLATFORM_ADMIN_ACCOUNT,
   MOCK_PROPERTIES,
-  MOCK_RESIDENT_SUMMARY,
-  MOCK_REVENUE_TREND,
   MOCK_REVENUE_TREND_BY_PROPERTY,
-  MOCK_SESSIONS,
   MOCK_STAFF_SUMMARY,
 } from "@/mock/data/seed";
 import type {
@@ -32,6 +53,7 @@ import type {
 } from "@/mock/repositories/interfaces";
 import type { ApiResponse, ListQueryParams } from "@/types/api";
 import type {
+  DemoSessionAccountDto,
   DynamicMasterCategorySummaryDto,
   DynamicMasterOptionDto,
   MasterGroupType,
@@ -92,6 +114,7 @@ function mapCatalogRoomToOwnerRoom(
 
   return {
     id: room.id,
+    orgId: room.orgId,
     propertyId: room.propertyId,
     propertyName: property.name,
     propertyCode: property.code,
@@ -146,14 +169,36 @@ export class MockPropertyRepository implements IPropertyRepository {
     params?: ListQueryParams,
   ): Promise<ApiResponse<PropertySummaryDto[]>> {
     hydrateRuntimeStore();
+    const ctxRes = resolveCallerContext();
+    if (!ctxRes.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(ctxRes.status, { message: ctxRes.message }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
+    const ctx = ctxRes.data;
+    if (ctx.isPlatformSuperAdmin) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Platform administrator sessions cannot list organization-scoped properties via workspace APIs.",
+        }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
+
     const search = params?.search?.trim().toLowerCase() ?? "";
-    const filtered = runtimeProperties.filter(
-      (prop) =>
+    const filtered = runtimeProperties.filter((prop) => {
+      if (!canCallerAccessProperty(ctx, prop.id)) return false;
+      return (
         !search ||
         prop.name.toLowerCase().includes(search) ||
         prop.locality.toLowerCase().includes(search) ||
-        prop.city.toLowerCase().includes(search),
-    );
+        prop.city.toLowerCase().includes(search)
+      );
+    });
     return buildSuccess(filtered, {
       pagination: {
         page: 1,
@@ -168,17 +213,23 @@ export class MockPropertyRepository implements IPropertyRepository {
 
   async getPropertyById(propertyId: string): Promise<ApiResponse<PropertySummaryDto>> {
     hydrateRuntimeStore();
-    const found = runtimeProperties.find((p) => p.id === propertyId);
-    if (!found) {
+    const ctxRes = resolveCallerContext();
+    if (!ctxRes.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: "The selected property could not be found.",
-        }),
+        error: createApiErrorDetail(ctxRes.status, { message: ctxRes.message }),
         requestId: generateRequestId("MOCK"),
       };
     }
-    return buildSuccess(found, { propertyId: found.id });
+    const propRes = assertPropertyAccess(ctxRes.data, propertyId);
+    if (!propRes.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(propRes.status, { message: propRes.message }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
+    return buildSuccess(propRes.data, { propertyId: propRes.data.id });
   }
 }
 
@@ -188,22 +239,53 @@ export class MockMasterRepository implements IMasterRepository {
     onlyActive = true,
   ): Promise<ApiResponse<DynamicMasterOptionDto[]>> {
     hydrateRuntimeStore();
-    const filtered = runtimeMasters.filter((item) => {
-      if (group && item.group !== group) return false;
-      if (onlyActive && !item.isActive) return false;
-      return true;
-    }).sort((a, b) => a.sortOrder - b.sortOrder);
+    const access = requireOwnerOrStaffAccess();
+    if (!access.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.status, {
+          message: access.message,
+        }),
+        requestId: generateRequestId("MST"),
+      };
+    }
 
-    return buildSuccess(filtered);
+    const filtered = listOrgScopedMasters(
+      access.data.caller.orgId,
+      group,
+      onlyActive,
+    );
+    return buildSuccess(filtered, { orgId: access.data.caller.orgId });
   }
 
   async listMasterCategories(): Promise<ApiResponse<DynamicMasterCategorySummaryDto[]>> {
     hydrateRuntimeStore();
-    const sorted = [...MOCK_DYNAMIC_MASTER_CATEGORIES].sort(
-      (a, b) => a.sortOrder - b.sortOrder,
-    );
-    return buildSuccess(sorted, {
-      totalCategories: sorted.length,
+    const access = requireOwnerOrStaffAccess();
+    if (!access.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.status, {
+          message: access.message,
+        }),
+        requestId: generateRequestId("MST"),
+      };
+    }
+
+    const orgCategories = [...MOCK_DYNAMIC_MASTER_CATEGORIES]
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((cat) => {
+        const orgOpts = runtimeMasters.filter(
+          (m) => m.orgId === access.data.caller.orgId && m.group === cat.code,
+        );
+        return {
+          ...cat,
+          orgId: access.data.caller.orgId,
+          configuredCount: orgOpts.length,
+        };
+      });
+    return buildSuccess(orgCategories, {
+      orgId: access.data.caller.orgId,
+      totalCategories: orgCategories.length,
     });
   }
 }
@@ -617,6 +699,7 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     const availableBedCount = nextBeds.filter((b) => b.state === "AVAILABLE").length;
     const savedRecord: RoomCatalogItemDto = {
       id: roomId,
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       locality: `${property.locality}, ${property.city}`,
@@ -667,13 +750,35 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
     propertyId: string,
   ): Promise<ApiResponse<OwnerDashboardSummaryDto>> {
     hydrateRuntimeStore();
-    const property =
-      MOCK_PROPERTIES.find((p) => p.id === propertyId) ?? MOCK_PROPERTIES[0];
+    const auth = authorizePortalAccess("admin", { propertyId });
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("OVW"),
+      };
+    }
 
-    const propertyRooms = runtimeRooms.filter((r) => r.propertyId === property.id);
+    const { caller } = auth.data;
+    const propCheck = assertPropertyAccess(caller, propertyId);
+    if (!propCheck.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(propCheck.status, {
+          message: propCheck.message,
+        }),
+        requestId: generateRequestId("OVW"),
+      };
+    }
+    const property = propCheck.data;
+
+    const propertyRooms = runtimeRooms.filter(
+      (r) => r.propertyId === property.id && r.orgId === caller.orgId,
+    );
     const beds = propertyRooms.flatMap((r) => r.beds);
 
-    // Aggregate realistic property-level numbers scoped to the selected property
     const totalBeds = property.totalBeds;
     const availableBeds = property.availableBeds;
     const heldBeds = beds.filter((b) => b.state === "HELD").length;
@@ -681,14 +786,69 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
     const occupiedBeds = Math.max(0, totalBeds - availableBeds - heldBeds - blockedBeds);
     const occupancyPercent = totalBeds > 0 ? Math.round((occupiedBeds / totalBeds) * 100) : 0;
 
-    const isPrimary = property.id === "prop_saltlake_01";
-    const arrivalsCount = isPrimary ? 3 : 1;
     const serviceRequestsCount = runtimeServiceRequests.filter(
       (req) =>
         req.propertyId === property.id &&
+        req.orgId === caller.orgId &&
         isServiceRequestUnresolved(req.status),
     ).length;
-    const lowStockCount = isPrimary ? 2 : 1;
+
+    const isSeedPrimary = property.id === "prop_saltlake_01";
+    const isSeedSecondary = property.id === "prop_newtown_02";
+
+    const propPaymentsCollected = runtimePayments
+      .filter(
+        (p) =>
+          p.propertyId === property.id &&
+          p.orgId === caller.orgId &&
+          p.recordedStatus === "RECORDED",
+      )
+      .reduce((acc, p) => acc + p.amount, 0);
+    const propBookingsPending = runtimeBookings.filter(
+      (b) => b.propertyId === property.id && b.orgId === caller.orgId,
+    );
+    const propArrivals = propBookingsPending.filter(
+      (b) => b.bookingStatus === "CONFIRMED" || b.bookingStatus === "PENDING",
+    ).length;
+    const propOutstanding = propBookingsPending
+      .filter(
+        (b) =>
+          b.bookingStatus !== "CANCELLED" &&
+          b.bookingStatus !== "REJECTED" &&
+          b.paymentStatus !== "PAID",
+      )
+      .reduce((acc, b) => {
+        const paidForBooking = runtimePayments
+          .filter((p) => p.bookingId === b.id && p.orgId === caller.orgId)
+          .reduce((sum, p) => sum + p.amount, 0);
+        return acc + Math.max(0, b.pricing.totalPayable - paidForBooking);
+      }, 0);
+    const propLowStock = runtimeInventoryItems.filter(
+      (i) =>
+        i.propertyId === property.id &&
+        i.orgId === caller.orgId &&
+        i.currentStock <= i.reorderLevel,
+    ).length;
+
+    const arrivalsCount = isSeedPrimary ? 3 : isSeedSecondary ? 1 : propArrivals;
+    const lowStockCount = isSeedPrimary ? 2 : isSeedSecondary ? 1 : propLowStock;
+    const collectedThisMonth = isSeedPrimary
+      ? 298500
+      : isSeedSecondary
+        ? 184000
+        : propPaymentsCollected;
+    const outstandingBalance = isSeedPrimary
+      ? 43500
+      : isSeedSecondary
+        ? 19200
+        : propOutstanding;
+    const revenueTrend = MOCK_REVENUE_TREND_BY_PROPERTY[property.id] ?? [
+      {
+        monthLabel: "Dec",
+        billed: collectedThisMonth + outstandingBalance,
+        collected: collectedThisMonth,
+      },
+    ];
 
     const summary: OwnerDashboardSummaryDto = {
       property,
@@ -700,13 +860,13 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
         blockedBeds,
         occupancyPercent,
       },
-      collectedThisMonth: isPrimary ? 298500 : 184000,
-      outstandingBalance: isPrimary ? 43500 : 19200,
+      collectedThisMonth,
+      outstandingBalance,
       collectionPeriodLabel: "December (demo)",
       openServiceRequests: serviceRequestsCount,
       lowStockItems: lowStockCount,
       confirmedArrivalsCount: arrivalsCount,
-      revenueTrend: MOCK_REVENUE_TREND_BY_PROPERTY[property.id] ?? MOCK_REVENUE_TREND,
+      revenueTrend,
       attentionItems: [
         {
           id: "att_1",
@@ -761,70 +921,461 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
       ],
     };
 
-    return buildSuccess(summary, { propertyId: property.id });
+    return buildSuccess(summary, { orgId: caller.orgId, propertyId: property.id });
   }
 
   async getResidentSummary(): Promise<ApiResponse<ResidentPortalSummaryDto>> {
-    return buildSuccess(MOCK_RESIDENT_SUMMARY, {
-      propertyId: "prop_saltlake_01",
+    hydrateRuntimeStore();
+    const access = requireResidentAccess();
+    if (!access.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.status, {
+          message: access.message,
+        }),
+        requestId: generateRequestId("OVW"),
+      };
+    }
+
+    const { caller, resident, property } = access.data;
+    const linkedBooking = resident.sourceBookingId
+      ? runtimeBookings.find(
+          (b) =>
+            b.id === resident.sourceBookingId &&
+            b.propertyId === property.id &&
+            b.orgId === caller.orgId,
+        )
+      : undefined;
+    const activeSub = runtimeMealSubscriptions.find(
+      (s) =>
+        s.residentId === resident.id &&
+        s.propertyId === property.id &&
+        s.orgId === caller.orgId &&
+        (s.status === "ACTIVE" || s.status === "PAUSED"),
+    );
+    const todaySlots = runtimeMealSchedules
+      .filter(
+        (m) =>
+          m.propertyId === property.id &&
+          m.orgId === caller.orgId &&
+          m.publishStatus === "PUBLISHED",
+      )
+      .slice(0, 4)
+      .map((m) => ({
+        id: m.id,
+        slotCode: m.slotCode,
+        slotLabel: m.slotLabel,
+        timeWindow: m.timeWindow,
+        dishSummary: m.mealName,
+        dietaryNote: m.dietLabel,
+        status: m.publishStatus,
+      }));
+    const ownRequests = runtimeServiceRequests
+      .filter(
+        (sr) =>
+          sr.residentId === resident.id &&
+          sr.propertyId === property.id &&
+          sr.orgId === caller.orgId,
+      )
+      .slice(0, 5)
+      .map((sr) => ({
+        id: sr.id,
+        title: sr.title,
+        category: sr.categoryLabel,
+        createdAt: sr.reportedAtIso,
+        status: (sr.status === "CLOSED" ? "RESOLVED" : sr.status === "CANCELLED" ? "OPEN" : sr.status) as
+          | "OPEN"
+          | "SCHEDULED"
+          | "IN_PROGRESS"
+          | "RESOLVED",
+      }));
+
+    const paidForBooking = linkedBooking
+      ? runtimePayments
+          .filter((p) => p.bookingId === linkedBooking.id && p.orgId === caller.orgId)
+          .reduce((sum, p) => sum + p.amount, 0)
+      : 0;
+    const balanceDue = linkedBooking
+      ? Math.max(0, linkedBooking.pricing.totalPayable - paidForBooking)
+      : 0;
+    const summary: ResidentPortalSummaryDto = {
+      residentName: resident.fullName,
+      propertyName: property.name,
+      roomLabel: resident.assignedRoomNo ?? "Pending",
+      bedLabel: resident.assignedBedLabel ?? "Allocation pending",
+      categoryLabel: resident.roomCategoryName,
+      nextDueInvoice: linkedBooking
+        ? {
+            id: `inv_${linkedBooking.id}`,
+            invoiceNo: linkedBooking.bookingReference,
+            periodLabel: "Stay billing summary",
+            dueDate: linkedBooking.moveInDate,
+            outstandingAmount: balanceDue,
+            status: balanceDue > 0 ? "DUE" : "PAID",
+          }
+        : null,
+      wifiStatus: resident.residentStatus === "ACTIVE" ? "ACTIVE" : "SUSPENDED",
+      mealPlanStatus: activeSub?.status === "PAUSED" ? "PAUSED" : "ACTIVE",
+      todayMeals: todaySlots,
+      recentRequests: ownRequests,
+    };
+
+    return buildSuccess(summary, {
+      orgId: caller.orgId,
+      propertyId: property.id,
+      residentId: resident.id,
     });
   }
 
   async getStaffSummary(): Promise<ApiResponse<StaffPortalSummaryDto>> {
-    return buildSuccess(MOCK_STAFF_SUMMARY, {
-      propertyId: "prop_saltlake_01",
+    hydrateRuntimeStore();
+    const auth = authorizePortalAccess("staff");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, {
+          message: auth.message,
+        }),
+        requestId: generateRequestId("OVW"),
+      };
+    }
+
+    const { caller } = auth.data;
+    const targetPropertyId = caller.activePropertyId || caller.assignedPropertyIds[0] || "";
+    const propCheck = assertPropertyAccess(caller, targetPropertyId);
+    if (!propCheck.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(propCheck.status, {
+          message: propCheck.message,
+        }),
+        requestId: generateRequestId("OVW"),
+      };
+    }
+    const property = propCheck.data;
+
+    const isSeedStaff =
+      caller.userId === "usr_staff_01" && property.id === "prop_saltlake_01";
+    const dynamicAssignments = runtimeServiceRequests
+      .filter(
+        (sr) =>
+          sr.propertyId === property.id &&
+          sr.orgId === caller.orgId &&
+          sr.status !== "CANCELLED",
+      )
+      .slice(0, 6)
+      .map((sr) => ({
+        id: sr.id,
+        title: sr.title,
+        locationLabel: sr.roomNo ?? property.name,
+        taskType: sr.categoryLabel,
+        dueTime: sr.targetResolutionDate ?? "Today",
+        status: (sr.status === "RESOLVED" || sr.status === "CLOSED"
+          ? "COMPLETED"
+          : sr.status === "IN_PROGRESS"
+            ? "IN_PROGRESS"
+            : "SCHEDULED") as "SCHEDULED" | "IN_PROGRESS" | "COMPLETED",
+        checklistTotal: 2,
+        checklistDone:
+          sr.status === "RESOLVED" || sr.status === "CLOSED"
+            ? 2
+            : sr.status === "IN_PROGRESS"
+              ? 1
+              : 0,
+      }));
+
+    const assignments = isSeedStaff
+      ? cloneData(MOCK_STAFF_SUMMARY.assignments)
+      : dynamicAssignments;
+
+    const summary: StaffPortalSummaryDto = {
+      staffName: caller.displayName,
+      roleLabel: caller.role.replaceAll("_", " "),
+      propertyName: property.name,
+      shiftLabel: isSeedStaff
+        ? MOCK_STAFF_SUMMARY.shiftLabel
+        : "Active shift · Assigned property queue",
+      completedTasks: assignments.filter((a) => a.status === "COMPLETED").length,
+      totalTasks: assignments.length,
+      assignments,
+    };
+
+    return buildSuccess(summary, {
+      orgId: caller.orgId,
+      propertyId: property.id,
     });
   }
 }
 
+const PORTAL_TO_WORKSPACE_TARGET: Record<
+  "owner" | "resident" | "staff" | "platform-admin",
+  WorkspacePortalTarget
+> = {
+  owner: "admin",
+  staff: "staff",
+  resident: "portal",
+  "platform-admin": "platform-admin",
+};
+
 export class MockAuthSessionRepository implements IAuthSessionRepository {
+  async getActiveDemoSession(): Promise<ApiResponse<UserSessionDto>> {
+    hydrateRuntimeStore();
+    const ctxRes = resolveCallerContext();
+    if (!ctxRes.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(ctxRes.status, {
+          message: ctxRes.message,
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+    return buildSuccess(toUserSessionDto(ctxRes.data));
+  }
+
   async getDemoSession(
-    portal: "owner" | "resident" | "staff",
+    portal: "owner" | "resident" | "staff" | "platform-admin",
+    options?: { pathname?: string; propertyId?: string },
   ): Promise<ApiResponse<UserSessionDto>> {
     hydrateRuntimeStore();
-    if (portal === "resident") {
-      const activeResId = runtimeResidentSessionState.activeResidentId;
-      if (!activeResId) {
-        return {
-          success: false,
-          error: createApiErrorDetail(401, {
-            message: "No active resident demo session. Select a resident account to sign in.",
-          }),
-          requestId: generateRequestId("AUTH"),
-        };
-      }
-      const resRecord = runtimeResidents.find(
-        (r) => r.id === activeResId && r.residentStatus !== "CANCELLED",
+    const workspace = PORTAL_TO_WORKSPACE_TARGET[portal];
+    const access = authorizePortalAccess(workspace, {
+      pathname: options?.pathname,
+      propertyId: options?.propertyId,
+    });
+    if (!access.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.status, {
+          message: access.message,
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+
+    return buildSuccess(toUserSessionDto(access.data.caller));
+  }
+
+  async listDemoAccounts(): Promise<ApiResponse<DemoSessionAccountDto[]>> {
+    hydrateRuntimeStore();
+    const accounts: DemoSessionAccountDto[] = [];
+
+    for (const mem of runtimeOrgMemberships) {
+      if (mem.status !== "ACTIVE") continue;
+      const org = runtimeOrganizations.find(
+        (o) => o.id === mem.orgId && o.status === "ACTIVE",
       );
-      if (!resRecord) {
-        return {
-          success: false,
-          error: createApiErrorDetail(401, {
-            message: "Demo resident session could not be verified.",
-          }),
-          requestId: generateRequestId("AUTH"),
-        };
-      }
-      const parts = resRecord.fullName.trim().split(/\s+/);
-      const initials =
-        parts.length >= 2
-          ? `${parts[0][0] ?? ""}${parts[parts.length - 1][0] ?? ""}`.toUpperCase()
-          : resRecord.fullName.slice(0, 2).toUpperCase();
-      return buildSuccess({
-        userId: `usr_${resRecord.id}`,
-        orgId: "org_sunrise_01",
-        displayName: resRecord.fullName,
-        email: resRecord.email ?? `${resRecord.residentReference.toLowerCase()}@example.test`,
-        role: "RESIDENT",
-        permissions: [],
-        assignedPropertyIds: [resRecord.propertyId],
-        activePropertyId: resRecord.propertyId,
-        residentId: resRecord.id,
-        residentReference: resRecord.residentReference,
-        avatarInitials: initials,
+      if (!org) continue;
+
+      const orgProps = runtimeProperties.filter((p) => p.orgId === org.id);
+      const effectiveIds =
+        mem.propertyScopeMode === "ALL_ORG_PROPERTIES"
+          ? orgProps.map((p) => p.id)
+          : mem.assignedPropertyIds.filter((id) =>
+              orgProps.some((p) => p.id === id),
+            );
+      const effectiveProps = orgProps.filter((p) => effectiveIds.includes(p.id));
+      const isOperationalStaff = OPERATIONAL_STAFF_PORTAL_ROLES.has(mem.role);
+      const isGuest = mem.role === "GUEST";
+
+      if (isGuest) continue;
+
+      accounts.push({
+        accountId: mem.membershipId,
+        accountKind: "ORG_MEMBER",
+        portalTarget: isOperationalStaff ? "staff" : "owner",
+        userId: mem.userId,
+        orgId: org.id,
+        orgName: org.name,
+        orgSlug: org.slug,
+        membershipId: mem.membershipId,
+        displayName: mem.displayName,
+        email: mem.email,
+        role: mem.role,
+        roleLabel:
+          mem.role === "ORG_OWNER"
+            ? "Org Owner"
+            : mem.role === "ORG_ADMIN"
+              ? "Org Admin"
+              : mem.role === "PROPERTY_MANAGER"
+                ? "Property Manager"
+                : mem.role === "HOUSEKEEPING"
+                  ? "Housekeeping Staff"
+                  : mem.role === "KITCHEN_STAFF"
+                    ? "Kitchen Staff"
+                    : mem.role === "SECURITY"
+                      ? "Security Staff"
+                      : mem.role === "RECEPTIONIST"
+                        ? "Receptionist"
+                        : mem.role === "ACCOUNTANT"
+                          ? "Accountant"
+                          : mem.role === "STOREKEEPER"
+                            ? "Storekeeper"
+                            : mem.role.replaceAll("_", " "),
+        propertyScopeMode: mem.propertyScopeMode,
+        assignedPropertyIds: effectiveIds,
+        propertySummary:
+          mem.propertyScopeMode === "ALL_ORG_PROPERTIES"
+            ? `All ${effectiveProps.length} org ${effectiveProps.length === 1 ? "property" : "properties"}`
+            : effectiveProps.map((p) => p.name).join(", ") || "No properties assigned",
+        isPlatformSuperAdmin: false,
+        avatarInitials: mem.avatarInitials,
+        isDemoMock: true,
       });
     }
-    return buildSuccess(MOCK_SESSIONS[portal]);
+
+    const resAccountsRes = await this.listDemoResidentAccounts();
+    if (resAccountsRes.success) {
+      for (const resAcc of resAccountsRes.data) {
+        const org = runtimeOrganizations.find((o) => o.id === resAcc.orgId);
+        if (!org || org.status !== "ACTIVE") continue;
+        accounts.push({
+          accountId: resAcc.residentId,
+          accountKind: "RESIDENT",
+          portalTarget: "resident",
+          userId: resAcc.userId,
+          orgId: org.id,
+          orgName: org.name,
+          orgSlug: org.slug,
+          residentId: resAcc.residentId,
+          displayName: resAcc.displayName,
+          email: resAcc.email,
+          role: "RESIDENT",
+          roleLabel: "Resident",
+          propertyScopeMode: "ASSIGNED_PROPERTIES",
+          assignedPropertyIds: [resAcc.propertyId],
+          propertySummary: `${resAcc.propertyName} (${resAcc.roomSummary})`,
+          isPlatformSuperAdmin: false,
+          avatarInitials: resAcc.avatarInitials,
+          isDemoMock: true,
+        });
+      }
+    }
+
+    accounts.push({
+      accountId: MOCK_PLATFORM_ADMIN_ACCOUNT.userId,
+      accountKind: "PLATFORM_ADMIN",
+      portalTarget: "platform",
+      userId: MOCK_PLATFORM_ADMIN_ACCOUNT.userId,
+      orgId: "platform",
+      orgName: "StayNest Platform Control Plane",
+      orgSlug: "staynest-platform",
+      displayName: MOCK_PLATFORM_ADMIN_ACCOUNT.displayName,
+      email: MOCK_PLATFORM_ADMIN_ACCOUNT.email,
+      role: "PLATFORM_SUPER_ADMIN",
+      roleLabel: "Platform Super Admin",
+      propertyScopeMode: "ASSIGNED_PROPERTIES",
+      assignedPropertyIds: [],
+      propertySummary: "Platform administration only (no org data access)",
+      isPlatformSuperAdmin: true,
+      avatarInitials: MOCK_PLATFORM_ADMIN_ACCOUNT.avatarInitials,
+      isDemoMock: true,
+    });
+
+    return buildSuccess(accounts);
+  }
+
+  async switchDemoAccount(accountId: string): Promise<ApiResponse<UserSessionDto>> {
+    hydrateRuntimeStore();
+    const cleanId = accountId.trim();
+    if (!cleanId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Select a demo account before switching sessions.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+
+    // 1. Platform Admin test session
+    if (cleanId === MOCK_PLATFORM_ADMIN_ACCOUNT.userId) {
+      runtimeActiveSessionState.accountKind = "PLATFORM_ADMIN";
+      runtimeActiveSessionState.userId = MOCK_PLATFORM_ADMIN_ACCOUNT.userId;
+      runtimeActiveSessionState.orgId = "platform";
+      runtimeActiveSessionState.membershipId = null;
+      runtimeActiveSessionState.residentId = null;
+      runtimeActiveSessionState.activePropertyId = null;
+      runtimeActiveSessionState.isPlatformSuperAdmin = true;
+      runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+      runtimeResidentSessionState.activeResidentId = null;
+      persistRuntimeActiveSession();
+      return this.getActiveDemoSession();
+    }
+
+    // 2. Organization Member (Owner / Manager / Staff)
+    const membership = runtimeOrgMemberships.find(
+      (m) => m.membershipId === cleanId || m.userId === cleanId,
+    );
+    if (membership) {
+      if (membership.status !== "ACTIVE") {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: `Cannot activate membership (${membership.status.toLowerCase()}).`,
+          }),
+          requestId: generateRequestId("AUTH"),
+        };
+      }
+      const org = runtimeOrganizations.find((o) => o.id === membership.orgId);
+      if (!org || org.status !== "ACTIVE") {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: `Organization is unavailable (${org?.status.toLowerCase() ?? "missing"}).`,
+          }),
+          requestId: generateRequestId("AUTH"),
+        };
+      }
+      const orgProps = runtimeProperties.filter((p) => p.orgId === org.id);
+      const firstPermitted =
+        membership.propertyScopeMode === "ALL_ORG_PROPERTIES"
+          ? orgProps[0]?.id ?? null
+          : membership.assignedPropertyIds.find((id) =>
+              orgProps.some((p) => p.id === id),
+            ) ?? null;
+
+      runtimeActiveSessionState.accountKind = "ORG_MEMBER";
+      runtimeActiveSessionState.userId = membership.userId;
+      runtimeActiveSessionState.orgId = org.id;
+      runtimeActiveSessionState.membershipId = membership.membershipId;
+      runtimeActiveSessionState.residentId = null;
+      runtimeActiveSessionState.activePropertyId = firstPermitted;
+      runtimeActiveSessionState.isPlatformSuperAdmin = false;
+      runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+      runtimeResidentSessionState.activeResidentId = null;
+      persistRuntimeActiveSession();
+      return this.getActiveDemoSession();
+    }
+
+    // 3. Resident Portal account
+    const resident = runtimeResidents.find((r) => r.id === cleanId);
+    if (resident) {
+      return this.switchDemoResidentSession(resident.id);
+    }
+
+    return {
+      success: false,
+      error: createApiErrorDetail(404, {
+        message: "Selected demo account could not be found.",
+      }),
+      requestId: generateRequestId("AUTH"),
+    };
+  }
+
+  async clearDemoSession(): Promise<ApiResponse<{ cleared: true }>> {
+    hydrateRuntimeStore();
+    runtimeActiveSessionState.accountKind = "NONE";
+    runtimeActiveSessionState.userId = null;
+    runtimeActiveSessionState.orgId = null;
+    runtimeActiveSessionState.membershipId = null;
+    runtimeActiveSessionState.residentId = null;
+    runtimeActiveSessionState.activePropertyId = null;
+    runtimeActiveSessionState.isPlatformSuperAdmin = false;
+    runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
+    runtimeResidentSessionState.activeResidentId = null;
+    persistRuntimeActiveSession();
+    return buildSuccess({ cleared: true });
   }
 
   async listDemoResidentAccounts(): Promise<ApiResponse<ResidentDemoAccountDto[]>> {
@@ -845,6 +1396,7 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
             : r.fullName.slice(0, 2).toUpperCase();
         return {
           userId: `usr_${r.id}`,
+          orgId: r.orgId,
           residentId: r.id,
           residentReference: r.residentReference,
           displayName: r.fullName,
@@ -877,14 +1429,42 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
         requestId: generateRequestId("AUTH"),
       };
     }
+    const org = runtimeOrganizations.find((o) => o.id === found.orgId);
+    if (!org || org.status !== "ACTIVE") {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Resident organization is currently unavailable.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
     runtimeResidentSessionState.activeResidentId = found.id;
-    persistRuntimeResidentSession();
-    return this.getDemoSession("resident");
+    runtimeActiveSessionState.accountKind = "RESIDENT";
+    runtimeActiveSessionState.userId = `usr_${found.id}`;
+    runtimeActiveSessionState.orgId = found.orgId;
+    runtimeActiveSessionState.membershipId = null;
+    runtimeActiveSessionState.residentId = found.id;
+    runtimeActiveSessionState.activePropertyId = found.propertyId;
+    runtimeActiveSessionState.isPlatformSuperAdmin = false;
+    runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+    persistRuntimeActiveSession();
+    return this.getActiveDemoSession();
   }
 
   async clearDemoResidentSession(): Promise<ApiResponse<{ cleared: true }>> {
     hydrateRuntimeStore();
     runtimeResidentSessionState.activeResidentId = null;
+    if (runtimeActiveSessionState.accountKind === "RESIDENT") {
+      runtimeActiveSessionState.accountKind = "NONE";
+      runtimeActiveSessionState.userId = null;
+      runtimeActiveSessionState.orgId = null;
+      runtimeActiveSessionState.membershipId = null;
+      runtimeActiveSessionState.residentId = null;
+      runtimeActiveSessionState.activePropertyId = null;
+      runtimeActiveSessionState.isPlatformSuperAdmin = false;
+      runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
+    }
     persistRuntimeResidentSession();
     return buildSuccess({ cleared: true });
   }

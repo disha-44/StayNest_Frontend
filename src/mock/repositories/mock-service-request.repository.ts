@@ -64,9 +64,11 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveServiceCategories(): DynamicMasterOptionDto[] {
+function getActiveServiceCategories(
+  orgId = "org_sunrise_01",
+): DynamicMasterOptionDto[] {
   return runtimeMasters.filter(
-    (m) => m.group === "SERVICE_CATEGORY" && m.isActive,
+    (m) => m.orgId === orgId && m.group === "SERVICE_CATEGORY" && m.isActive,
   ).sort((a, b) => a.sortOrder - b.sortOrder);
 }
 
@@ -575,6 +577,7 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     const created: OwnerServiceRequestDto = {
       id: requestId,
       requestReference,
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,

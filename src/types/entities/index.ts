@@ -6,12 +6,90 @@ import type {
   RoleCode,
 } from "@/types/common";
 
+export type OrganizationStatus =
+  | "ONBOARDING"
+  | "ACTIVE"
+  | "SUSPENDED"
+  | "ARCHIVED";
+
+export type OrganizationPlanTierCode =
+  | "DEMO"
+  | "STARTER"
+  | "GROWTH"
+  | "ENTERPRISE";
+
+export type OrganizationSubscriptionStatus =
+  | "TRIAL"
+  | "ACTIVE"
+  | "PAST_DUE"
+  | "SUSPENDED";
+
+export interface OrganizationBrandingDto {
+  displayName: string;
+  tagline?: string;
+  logoUrl?: string;
+  primaryColorHex?: string;
+}
+
+export interface OrganizationSupportContactDto {
+  phone?: string;
+  email?: string;
+  websiteUrl?: string;
+  city?: string;
+}
+
+export interface OrganizationSubscriptionMetaDto {
+  planTierCode: OrganizationPlanTierCode;
+  planLabel: string;
+  subscriptionStatus: OrganizationSubscriptionStatus;
+  maxProperties: number;
+  maxBeds: number;
+  isBillingConfigured: false;
+}
+
 export interface OrganizationDto {
   id: EntityId;
   code: string;
+  slug: string;
   name: string;
+  legalName?: string;
+  status: OrganizationStatus;
   currency: CurrencyCode;
   timezone: string;
+  branding: OrganizationBrandingDto;
+  supportContact: OrganizationSupportContactDto;
+  subscriptionMeta: OrganizationSubscriptionMetaDto;
+  createdAtIso: ISODateString;
+  updatedAtIso: ISODateString;
+  isDemoMock?: boolean;
+}
+
+export type OrgPropertyScopeMode =
+  | "ALL_ORG_PROPERTIES"
+  | "ASSIGNED_PROPERTIES";
+
+export type OrgMembershipStatus =
+  | "ACTIVE"
+  | "INVITED"
+  | "SUSPENDED"
+  | "REVOKED";
+
+export interface OrgMembershipDto {
+  membershipId: EntityId;
+  userId: EntityId;
+  orgId: EntityId;
+  displayName: string;
+  email: string;
+  avatarInitials: string;
+  role: RoleCode;
+  permissions: PermissionCode[];
+  propertyScopeMode: OrgPropertyScopeMode;
+  assignedPropertyIds: EntityId[];
+  status: OrgMembershipStatus;
+  staffProfileId?: EntityId;
+  createdAtIso: ISODateString;
+  updatedAtIso: ISODateString;
+  isDemoMock?: boolean;
 }
 
 export interface PropertySummaryDto {
@@ -65,6 +143,12 @@ export interface DynamicMasterOptionDto {
 export interface UserSessionDto {
   userId: EntityId;
   orgId: EntityId;
+  orgSlug?: string;
+  orgName?: string;
+  orgStatus?: OrganizationStatus;
+  membershipId?: EntityId;
+  propertyScopeMode?: OrgPropertyScopeMode;
+  isPlatformSuperAdmin?: boolean;
   displayName: string;
   email: string;
   role: RoleCode;
@@ -76,12 +160,37 @@ export interface UserSessionDto {
   avatarInitials: string;
 }
 
+export type DemoAccountKind = "ORG_MEMBER" | "RESIDENT" | "PLATFORM_ADMIN";
+
+export interface DemoSessionAccountDto {
+  accountId: string;
+  accountKind: DemoAccountKind;
+  portalTarget: "owner" | "resident" | "staff" | "platform";
+  userId: EntityId;
+  orgId: EntityId;
+  orgName: string;
+  orgSlug: string;
+  membershipId?: EntityId;
+  residentId?: EntityId;
+  displayName: string;
+  email: string;
+  role: RoleCode;
+  roleLabel: string;
+  propertyScopeMode: OrgPropertyScopeMode;
+  assignedPropertyIds: EntityId[];
+  propertySummary: string;
+  isPlatformSuperAdmin: boolean;
+  avatarInitials: string;
+  isDemoMock: true;
+}
+
 export type BedAvailabilityState = "AVAILABLE" | "OCCUPIED" | "HELD" | "BLOCKED";
 
 export type RoomListingStatus = "PUBLISHED" | "DRAFT" | "UNLISTED";
 
 export interface RoomCatalogItemDto {
   id: EntityId;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   locality: string;
@@ -123,6 +232,7 @@ export interface OwnerRoomBedDto {
 
 export interface OwnerRoomCategoryOptionDto {
   id: EntityId;
+  orgId: EntityId;
   propertyId: EntityId;
   slug: string;
   name: string;
@@ -138,6 +248,7 @@ export interface OwnerRoomCategoryOptionDto {
 
 export interface OwnerPhysicalRoomDto {
   id: EntityId;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -354,6 +465,7 @@ export type BookingInvoiceStatus = "NOT_ISSUED" | "DRAFT" | "DUE" | "PAID";
 export interface OwnerPublicInquiryDto {
   id: EntityId;
   inquiryReferenceId: string;
+  orgId: EntityId;
   mode: "GENERAL_INQUIRY" | "AVAILABILITY_INQUIRY" | "VISIT_REQUEST";
   modeLabel: string;
   propertyId: EntityId;
@@ -385,6 +497,7 @@ export interface BookingActivityEntryDto {
 export interface OwnerBookingDto {
   id: EntityId;
   bookingReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -518,6 +631,7 @@ export interface ResidentActivityEntryDto {
 export interface OwnerResidentDto {
   id: EntityId;
   residentReference: string;
+  orgId: EntityId;
   origin: OwnerResidentOrigin;
   propertyId: EntityId;
   propertyName: string;
@@ -676,6 +790,7 @@ export interface StaffActivityEntryDto {
 export interface OwnerStaffMemberDto {
   id: EntityId;
   staffReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -777,6 +892,7 @@ export type InventoryStockOutPurpose =
 export interface OwnerInventoryItemDto {
   id: EntityId;
   sku: string;
+  orgId: EntityId;
   name: string;
   categoryCode: string;
   categoryLabel: string;
@@ -803,6 +919,7 @@ export interface OwnerInventoryItemDto {
 export interface OwnerInventoryTransactionDto {
   id: EntityId;
   transactionRef: string;
+  orgId: EntityId;
   itemId: EntityId;
   itemSku: string;
   itemName: string;
@@ -945,6 +1062,7 @@ export type ObligationDueStatus = "NOT_SET" | "UPCOMING" | "OVERDUE" | "SETTLED"
 export interface OwnerPaymentRecordDto {
   id: EntityId;
   paymentReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -969,6 +1087,7 @@ export interface OwnerPaymentRecordDto {
 export interface OwnerExpenseRecordDto {
   id: EntityId;
   expenseReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -991,6 +1110,7 @@ export interface OwnerExpenseRecordDto {
 export interface OwnerRentObligationDto {
   bookingId: EntityId;
   bookingReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   guestName: string;
@@ -1189,6 +1309,7 @@ export interface ServiceRequestActivityEntryDto {
 export interface OwnerServiceRequestDto {
   id: EntityId;
   requestReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -1357,6 +1478,7 @@ export type MealSubscriptionStatus =
 export type MealAttendanceStatus = "PRESENT" | "SKIPPED" | "GUEST_MEAL";
 
 export interface OwnerPropertyMealConfigDto {
+  orgId: EntityId;
   propertyId: EntityId;
   mealsServiceEnabled: boolean;
   mealPolicyNote: string;
@@ -1368,6 +1490,7 @@ export interface OwnerPropertyMealConfigDto {
 export interface OwnerMealScheduleEntryDto {
   id: EntityId;
   scheduleReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -1390,6 +1513,7 @@ export interface OwnerMealScheduleEntryDto {
 export interface OwnerMealPlanDto {
   id: EntityId;
   planReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   propertyCode: string;
@@ -1418,6 +1542,7 @@ export interface MealSubscriptionActivityDto {
 export interface OwnerMealSubscriptionDto {
   id: EntityId;
   subscriptionReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   propertyName: string;
   residentId: EntityId;
@@ -1442,6 +1567,7 @@ export interface OwnerMealSubscriptionDto {
 export interface OwnerMealAttendanceDto {
   id: EntityId;
   attendanceReference: string;
+  orgId: EntityId;
   propertyId: EntityId;
   attendanceDate: ISODateString;
   slotCode: MealSlotCode;
@@ -1925,6 +2051,7 @@ export interface OwnerGeneralPreferencesDto {
 }
 
 export interface OwnerOperationalSettingsDto {
+  orgId: EntityId;
   propertyId: EntityId;
   mealsServiceEnabled: boolean;
   mealPolicyNote: string;
@@ -1959,6 +2086,7 @@ export interface OwnerDynamicMasterRecordDto extends DynamicMasterOptionDto {
 
 export interface OwnerSettingsAuditEntryDto {
   id: string;
+  orgId: EntityId;
   scope: SettingsScopeType;
   propertyId?: EntityId;
   propertyCode?: string;

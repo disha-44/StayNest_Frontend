@@ -12,6 +12,7 @@ import {
   hydrateRuntimeStore,
   persistRuntimeBookings,
   persistRuntimeOnboardingRecords,
+  persistRuntimeRenewalRequests,
   persistRuntimeResidentRequests,
   persistRuntimeResidents,
   persistRuntimeRooms,
@@ -20,6 +21,7 @@ import {
   runtimeOnboardingRecords,
   runtimePayments,
   runtimeResidentMoveOutRequests,
+  runtimeResidentRenewalRequests,
   runtimeResidents,
   runtimeRooms,
 } from "@/mock/repositories/booking-inventory-store";
@@ -32,6 +34,11 @@ import {
   findMissingCheckInChecklistLabels,
   getOrCreateOnboardingRecord,
 } from "@/mock/repositories/onboarding-helpers";
+import {
+  buildOwnerRenewalViewDto,
+  evaluateRenewalAvailability,
+  evaluateRenewalMoveOutConflict,
+} from "@/mock/repositories/renewal-helpers";
 import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
   CancelOwnerCheckoutInput,
@@ -53,6 +60,9 @@ import type {
   OwnerOnboardingListResultDto,
   OwnerOnboardingRecordDto,
   OwnerOnboardingSummaryItemDto,
+  OwnerRenewalFilterStatus,
+  OwnerRenewalListResultDto,
+  OwnerRenewalRequestViewDto,
   OwnerRequestReviewFilterStatus,
   OwnerResidentDto,
   OwnerResidentListResultDto,
@@ -62,6 +72,7 @@ import type {
   RecordResidentNoticeInput,
   ResidentMoveOutRequestDto,
   ReviewOwnerMoveOutRequestInput,
+  ReviewOwnerRenewalInput,
   RoomCatalogItemDto,
   SaveOnboardingChecklistInput,
   SaveOwnerCheckoutProgressInput,
@@ -83,6 +94,10 @@ const processedCheckoutMutations = new Map<string, OwnerCheckoutSummaryItemDto>(
 const processedOnboardingCheckInMutations = new Map<
   string,
   OwnerOnboardingSummaryItemDto
+>();
+const processedRenewalReviewMutations = new Map<
+  string,
+  OwnerRenewalRequestViewDto
 >();
 
 function upsertOnboardingRecord(
@@ -405,6 +420,7 @@ function buildCheckoutSummaryItem(
   return {
     requestId: req.id,
     requestReference: req.requestReference,
+    orgId: req.orgId,
     residentId: req.residentId,
     residentReference: req.residentReference,
     residentName: resident?.fullName ?? req.residentReference,
@@ -1072,6 +1088,7 @@ export class MockResidentRepository implements IResidentRepository {
     const newResident: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
       residentReference: generateResidentRef(),
+      orgId: property.orgId,
       origin: "BOOKING",
       propertyId: property.id,
       propertyName: property.name,
@@ -1472,6 +1489,7 @@ export class MockResidentRepository implements IResidentRepository {
     const created: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
       residentReference: generateResidentRef(),
+      orgId: property.orgId,
       origin: "MANUAL",
       propertyId: property.id,
       propertyName: property.name,
@@ -1835,6 +1853,7 @@ export class MockResidentRepository implements IResidentRepository {
       return {
         id: req.id,
         requestReference: req.requestReference,
+        orgId: req.orgId,
         residentId: req.residentId,
         residentReference: req.residentReference,
         residentName: resident?.fullName ?? req.residentReference,
@@ -2062,6 +2081,7 @@ export class MockResidentRepository implements IResidentRepository {
     const viewDto: OwnerResidentMoveOutRequestViewDto = {
       id: req.id,
       requestReference: req.requestReference,
+      orgId: req.orgId,
       residentId: req.residentId,
       residentReference: req.residentReference,
       residentName: resident.fullName,
@@ -3146,6 +3166,7 @@ export class MockResidentRepository implements IResidentRepository {
       resident = {
         id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
         residentReference: generateResidentRef(),
+        orgId: property.orgId,
         origin: "BOOKING",
         propertyId: property.id,
         propertyName: property.name,
@@ -3912,6 +3933,433 @@ export class MockResidentRepository implements IResidentRepository {
         error: createApiErrorDetail(500, {
           message:
             "Check-in could not be completed and was rolled back atomically. Booking, resident, room/bed, and onboarding state remain unchanged — please retry.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+  }
+
+  async listOwnerRenewals(
+    propertyId: string,
+    params?: {
+      search?: string;
+      status?: OwnerRenewalFilterStatus;
+    },
+  ): Promise<ApiResponse<OwnerRenewalListResultDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to view stay renewals for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const scopedAll = runtimeResidentRenewalRequests
+      .filter((r) => r.propertyId === propertyId)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map((r) => buildOwnerRenewalViewDto(r, property.name));
+
+    const pendingCount = scopedAll.filter(
+      (i) => i.status === "PENDING_OWNER_REVIEW",
+    ).length;
+    const approvedCount = scopedAll.filter((i) => i.status === "APPROVED").length;
+    const rejectedCount = scopedAll.filter((i) => i.status === "REJECTED").length;
+    const withdrawnCount = scopedAll.filter(
+      (i) => i.status === "WITHDRAWN",
+    ).length;
+    const expiredCount = scopedAll.filter((i) => i.status === "EXPIRED").length;
+
+    let filtered = scopedAll;
+    if (params?.status && params.status !== "ALL") {
+      filtered = filtered.filter((i) => i.status === params.status);
+    }
+    const q = params?.search?.trim().toLowerCase() ?? "";
+    if (q) {
+      filtered = filtered.filter(
+        (i) =>
+          i.requestReference.toLowerCase().includes(q) ||
+          i.residentName.toLowerCase().includes(q) ||
+          i.residentReference.toLowerCase().includes(q) ||
+          i.bookingReference.toLowerCase().includes(q) ||
+          (i.assignedRoomNo?.toLowerCase().includes(q) ?? false),
+      );
+    }
+
+    return buildSuccess(
+      {
+        items: filtered,
+        pendingCount,
+        approvedCount,
+        rejectedCount,
+        withdrawnCount,
+        expiredCount,
+      },
+      { propertyId },
+    );
+  }
+
+  async getOwnerRenewalById(
+    propertyId: string,
+    renewalId: string,
+  ): Promise<ApiResponse<OwnerRenewalRequestViewDto>> {
+    hydrateRuntimeStore();
+    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Owner account is not authorized for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentRenewalRequests.find(
+      (r) => r.id === renewalId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Stay renewal request was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: renewal request belongs to another property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    return buildSuccess(buildOwnerRenewalViewDto(req, property.name), {
+      propertyId,
+    });
+  }
+
+  async reviewResidentRenewal(
+    input: ReviewOwnerRenewalInput,
+  ): Promise<ApiResponse<OwnerRenewalRequestViewDto>> {
+    hydrateRuntimeStore();
+
+    if (
+      input.idempotencyKey &&
+      processedRenewalReviewMutations.has(input.idempotencyKey)
+    ) {
+      return buildSuccess(
+        processedRenewalReviewMutations.get(input.idempotencyKey)!,
+        { propertyId: input.propertyId, idempotentReplay: true },
+      );
+    }
+
+    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
+    if (!property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, { message: "Property not found." }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Owner account is not authorized to review renewals for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const req = runtimeResidentRenewalRequests.find(
+      (r) => r.id === input.renewalId.trim(),
+    );
+    if (!req) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Stay renewal request was not found.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (req.propertyId !== input.propertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Cross-property access forbidden: cannot review another property's renewal request.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Only pending renewal requests can be approved or rejected (current status: ${req.status}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (input.decision !== "APPROVED" && input.decision !== "REJECTED") {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Renewal decision must be APPROVED or REJECTED.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const cleanInternalNote = input.internalOwnerNote?.trim() || undefined;
+
+    if (input.decision === "REJECTED") {
+      const cleanReason = input.rejectionReason?.trim() ?? "";
+      if (cleanReason.length < 5) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message: "Provide a clear rejection reason (at least 5 characters).",
+            fieldErrors: {
+              rejectionReason: ["Enter a rejection reason (at least 5 characters)."],
+            },
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+
+      if (input.simulateFailure) {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Simulated server error rejecting renewal request. Stay dates remain untouched.",
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+
+      req.status = "REJECTED";
+      req.rejectionReason = cleanReason;
+      req.reviewedAtIso = nowIso;
+      req.reviewedBy = reviewerLabel;
+      req.internalOwnerNote = cleanInternalNote;
+
+      const linkedResident = runtimeResidents.find(
+        (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      );
+      if (linkedResident) {
+        linkedResident.activityLog.unshift({
+          id: `res_act_ren_rej_${Date.now().toString(36)}`,
+          timestampIso: nowIso,
+          actorLabel: reviewerLabel,
+          action: `Rejected stay extension request ${req.requestReference}`,
+          note: `Stay remains unchanged through ${req.previousEndDate}.`,
+        });
+        linkedResident.updatedAtIso = nowIso;
+        persistRuntimeResidents();
+      }
+
+      persistRuntimeRenewalRequests();
+
+      const rejectedDto = buildOwnerRenewalViewDto(req, property.name);
+      if (input.idempotencyKey) {
+        processedRenewalReviewMutations.set(
+          input.idempotencyKey,
+          cloneData(rejectedDto),
+        );
+      }
+      return buildSuccess(rejectedDto, { propertyId: input.propertyId });
+    }
+
+    // APPROVAL PATH
+    const resident = runtimeResidents.find(
+      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+    );
+    const booking = runtimeBookings.find(
+      (b) => b.id === req.bookingId && b.propertyId === input.propertyId,
+    );
+
+    if (!resident || resident.residentStatus !== "ACTIVE") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Cannot approve extension: resident must remain ACTIVE (current status: ${resident?.residentStatus ?? "MISSING"}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (!booking || booking.bookingStatus !== "CHECKED_IN") {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Cannot approve extension: booking must remain CHECKED_IN (current status: ${booking?.bookingStatus ?? "MISSING"}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (
+      (input.expectedCurrentEndDate &&
+        booking.expectedMoveOutDate !== input.expectedCurrentEndDate) ||
+      booking.expectedMoveOutDate !== req.previousEndDate
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message: `Stale renewal request: booking end date changed since submission (${booking.expectedMoveOutDate ?? "none"} vs baseline ${req.previousEndDate}). Refresh and re-verify.`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    if (
+      !isValidCalendarIsoDate(req.requestedNewEndDate) ||
+      req.requestedNewEndDate <= (booking.expectedMoveOutDate ?? "")
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: `Requested extension end date (${req.requestedNewEndDate}) must be later than current booking end date (${booking.expectedMoveOutDate}).`,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const moveOutConflict = evaluateRenewalMoveOutConflict(resident, booking);
+    if (moveOutConflict.hasConflict) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            moveOutConflict.conflictMessage ??
+            "Conflicting move-out or checkout state prevents renewal approval.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const availability = evaluateRenewalAvailability(req, resident, booking);
+    if (!availability.isAvailable) {
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            availability.blockers[0] ??
+            "Assigned room/bed is unavailable for the requested extension dates.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const preDto = buildOwnerRenewalViewDto(req, property.name);
+    if (preDto.financialReview.requiresManualReview) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: preDto.financialReview.pricingNote,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    // Atomic transaction with pre-mutation snapshots (booking, resident, renewal request)
+    const bookingSnapshot = cloneData(booking);
+    const residentSnapshot = cloneData(resident);
+    const reqSnapshot = cloneData(req);
+
+    try {
+      const prevEnd = booking.expectedMoveOutDate ?? req.previousEndDate;
+      booking.expectedMoveOutDate = req.requestedNewEndDate;
+      booking.updatedAtIso = nowIso;
+      booking.activityLog.push({
+        id: `act_ren_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: reviewerLabel,
+        action: `Stay extended via renewal ${req.requestReference}`,
+        fromStatus: booking.bookingStatus,
+        toStatus: booking.bookingStatus,
+        note: `Planned stay end date updated from ${prevEnd} to ${req.requestedNewEndDate} (+${req.additionalDays} days). Bed allocation & check-in date preserved.`,
+      });
+
+      if (input.simulateFailure) {
+        throw new Error(
+          "Simulated renewal approval failure mid-transaction.",
+        );
+      }
+
+      resident.expectedMoveOutDate = req.requestedNewEndDate;
+      resident.updatedAtIso = nowIso;
+      resident.activityLog.unshift({
+        id: `res_act_ren_ok_${Date.now().toString(36)}`,
+        timestampIso: nowIso,
+        actorLabel: reviewerLabel,
+        action: `Stay extension approved (${req.requestReference})`,
+        note: `Stay end date extended from ${prevEnd} to ${req.requestedNewEndDate}. Original check-in date (${resident.moveInDate}) and room/bed assignment preserved.`,
+      });
+
+      req.status = "APPROVED";
+      req.reviewedAtIso = nowIso;
+      req.reviewedBy = reviewerLabel;
+      req.internalOwnerNote = cleanInternalNote;
+
+      // Note: ZERO payment/refund mutations, ZERO bed reassignment, ZERO resident status change!
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeRenewalRequests();
+
+      const approvedDto = buildOwnerRenewalViewDto(req, property.name);
+      if (input.idempotencyKey) {
+        processedRenewalReviewMutations.set(
+          input.idempotencyKey,
+          cloneData(approvedDto),
+        );
+      }
+      return buildSuccess(approvedDto, { propertyId: input.propertyId });
+    } catch {
+      Object.assign(booking, bookingSnapshot);
+      Object.assign(resident, residentSnapshot);
+      Object.assign(req, reqSnapshot);
+
+      persistRuntimeBookings();
+      persistRuntimeResidents();
+      persistRuntimeRenewalRequests();
+
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Stay extension approval failed and was rolled back atomically. Existing stay dates remain unchanged — please retry.",
         }),
         requestId: generateRequestId("RES"),
       };

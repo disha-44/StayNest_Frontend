@@ -12,6 +12,7 @@ import { MOCK_PROPERTY_DETAIL_EXTENSIONS } from "@/mock/data/public/property-det
 import { MOCK_PROPERTY_SETTINGS } from "@/mock/data/settings-seed";
 import {
   hydrateRuntimeStore,
+  persistRuntimeRenewalRequests,
   persistRuntimeResidentRequests,
   persistRuntimeResidents,
   persistRuntimeServiceRequests,
@@ -24,17 +25,22 @@ import {
   runtimeMealSubscriptions,
   runtimeOnboardingRecords,
   runtimePayments,
-  runtimeProperties,
   runtimePropertyMealConfigs,
   runtimePropertySettings,
   runtimeResidentMealRequests,
   runtimeResidentMoveOutRequests,
-  runtimeResidentSessionState,
-  runtimeResidents,
+  runtimeResidentRenewalRequests,
   runtimeRooms,
   runtimeServiceRequests,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IResidentPortalRepository } from "@/mock/repositories/interfaces";
+import { requireResidentAccess } from "@/mock/repositories/tenant-context";
+import {
+  RENEWAL_ESTIMATE_DISCLAIMER,
+  calculateRenewalEstimate,
+  computeCalendarDaysBetween,
+  evaluateRenewalMoveOutConflict,
+} from "@/mock/repositories/renewal-helpers";
 import type { ApiResponse } from "@/types/api";
 import type {
   AddResidentServiceFollowUpInput,
@@ -53,16 +59,19 @@ import type {
   ResidentPaymentRecordDto,
   ResidentPaymentsWorkspaceDto,
   ResidentProfileDto,
+  ResidentRenewalRequestDto,
   ResidentServiceRequestActivityDto,
   ResidentServiceRequestDto,
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
   ServiceRequestActivityEntryDto,
   SubmitResidentMealRequestInput,
+  SubmitResidentRenewalInput,
   UpdateResidentSelfProfileInput,
 } from "@/types/entities";
 
 const processedMoveOutMutations = new Map<string, ResidentMoveOutRequestDto>();
+const processedRenewalMutations = new Map<string, ResidentRenewalRequestDto>();
 const processedSrCreateMutations = new Map<string, ResidentServiceRequestDto>();
 const processedSrFollowUpMutations = new Map<string, ResidentServiceRequestDto>();
 const processedMealReqMutations = new Map<string, ResidentMealRequestDto>();
@@ -118,41 +127,19 @@ function resolveAuthenticatedResident():
   | { ok: true; resident: OwnerResidentDto; property: PropertySummaryDto }
   | { ok: false; status: 401 | 403 | 404; message: string } {
   hydrateRuntimeStore();
-  const activeId = runtimeResidentSessionState.activeResidentId?.trim();
-  if (!activeId) {
+  const accessRes = requireResidentAccess();
+  if (!accessRes.ok) {
     return {
       ok: false,
-      status: 401,
-      message: "Active resident session is required. Sign in via Demo Login to access the Resident Portal.",
+      status: accessRes.status,
+      message: accessRes.message,
     };
   }
-
-  const resident = runtimeResidents.find((r) => r.id === activeId);
-  if (!resident) {
-    return {
-      ok: false,
-      status: 403,
-      message: "Authenticated resident identity could not be verified.",
-    };
-  }
-  if (resident.residentStatus === "CANCELLED") {
-    return {
-      ok: false,
-      status: 403,
-      message: "Resident portal access is unavailable for cancelled bookings.",
-    };
-  }
-
-  const property = runtimeProperties.find((p) => p.id === resident.propertyId);
-  if (!property) {
-    return {
-      ok: false,
-      status: 404,
-      message: "Assigned resident property record was not found.",
-    };
-  }
-
-  return { ok: true, resident, property };
+  return {
+    ok: true,
+    resident: accessRes.data.resident,
+    property: accessRes.data.property,
+  };
 }
 
 function resolvePropertyPublicSnapshot(property: PropertySummaryDto) {
@@ -344,6 +331,7 @@ function toResidentSafeMoveOutRequest(
   return {
     id: req.id,
     requestReference: req.requestReference,
+    orgId: req.orgId,
     residentId: req.residentId,
     residentReference: req.residentReference,
     propertyId: req.propertyId,
@@ -369,6 +357,7 @@ function toResidentSafeMealRequest(
   return {
     id: req.id,
     requestReference: req.requestReference,
+    orgId: req.orgId,
     residentId: req.residentId,
     residentReference: req.residentReference,
     residentName: req.residentName,
@@ -383,6 +372,34 @@ function toResidentSafeMealRequest(
     createdAtIso: req.createdAtIso,
     reviewedAtIso: req.reviewedAtIso,
     // Strip Owner-only decision metadata (reviewedBy, ownerDecisionNote, resultingSubscriptionId)
+    isDemoMock: true,
+  };
+}
+
+function toResidentSafeRenewalRequest(
+  req: ResidentRenewalRequestDto,
+): ResidentRenewalRequestDto {
+  return {
+    id: req.id,
+    requestReference: req.requestReference,
+    orgId: req.orgId,
+    residentId: req.residentId,
+    residentReference: req.residentReference,
+    propertyId: req.propertyId,
+    bookingId: req.bookingId,
+    bookingReference: req.bookingReference,
+    previousEndDate: req.previousEndDate,
+    requestedNewEndDate: req.requestedNewEndDate,
+    additionalDays: req.additionalDays,
+    monthlyRentSnapshot: req.monthlyRentSnapshot,
+    estimatedExtensionAmount: req.estimatedExtensionAmount,
+    estimateDisclaimer: req.estimateDisclaimer,
+    residentNote: req.residentNote,
+    status: req.status,
+    rejectionReason: req.rejectionReason,
+    createdAtIso: req.createdAtIso,
+    reviewedAtIso: req.reviewedAtIso,
+    // Strictly strip Owner-only internal metadata (reviewedBy, internalOwnerNote)
     isDemoMock: true,
   };
 }
@@ -572,6 +589,39 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
         ? "Pre-Arrival Onboarding Pending"
         : "Check-In & Onboarding Completed";
 
+    const renewalRequests = runtimeResidentRenewalRequests
+      .filter((r) => r.propertyId === property.id && r.residentId === resident.id)
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .map(toResidentSafeRenewalRequest);
+
+    const linkedBooking = resident.sourceBookingId
+      ? runtimeBookings.find(
+          (b) => b.id === resident.sourceBookingId && b.propertyId === property.id,
+        )
+      : undefined;
+    const hasPendingRenewal = renewalRequests.some(
+      (r) => r.status === "PENDING_OWNER_REVIEW",
+    );
+    const moveOutConflict = evaluateRenewalMoveOutConflict(resident, linkedBooking);
+    const currentEndDate =
+      linkedBooking?.expectedMoveOutDate ?? resident.expectedMoveOutDate;
+
+    let renewalIneligibilityReason: string | undefined;
+    if (resident.residentStatus !== "ACTIVE") {
+      renewalIneligibilityReason = `Stay extensions are only available for Active residents (current status: ${resident.residentStatus}).`;
+    } else if (!linkedBooking || linkedBooking.bookingStatus !== "CHECKED_IN") {
+      renewalIneligibilityReason =
+        "Stay extension requires an active Checked-In booking linked to your stay.";
+    } else if (!currentEndDate) {
+      renewalIneligibilityReason =
+        "Your current stay has no defined end date; contact your property desk for monthly continuation terms.";
+    } else if (moveOutConflict.hasConflict) {
+      renewalIneligibilityReason = moveOutConflict.conflictMessage;
+    } else if (hasPendingRenewal) {
+      renewalIneligibilityReason =
+        "A stay extension request is already awaiting Owner review.";
+    }
+
     return buildSuccess({
       residentId: resident.id,
       residentReference: resident.residentReference,
@@ -596,7 +646,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       assignedBedLabel: resident.assignedBedLabel,
       moveInDate: resident.moveInDate,
       actualCheckInDate,
-      expectedMoveOutDate: resident.expectedMoveOutDate,
+      expectedMoveOutDate: currentEndDate,
       actualMoveOutDate: resident.actualMoveOutDate,
       noticeDate: resident.noticeDate,
       onboardingStatusLabel,
@@ -608,6 +658,9 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       moveOutRequests,
       canSubmitMoveOutRequest:
         resident.residentStatus === "ACTIVE" && !hasPendingMoveOut,
+      renewalRequests,
+      canSubmitRenewalRequest: !renewalIneligibilityReason,
+      renewalIneligibilityReason,
     });
   }
 
@@ -670,6 +723,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     const requestRecord: ResidentMoveOutRequestDto = {
       id: `mor_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       requestReference: requestRef,
+      orgId: property.orgId,
       residentId: resident.id,
       residentReference: resident.residentReference,
       propertyId: property.id,
@@ -733,6 +787,174 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     return buildSuccess(toResidentSafeMoveOutRequest(req));
   }
 
+  async submitRenewalRequest(
+    input: SubmitResidentRenewalInput,
+  ): Promise<ApiResponse<ResidentRenewalRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    if (input.idempotencyKey && processedRenewalMutations.has(input.idempotencyKey)) {
+      return buildSuccess(processedRenewalMutations.get(input.idempotencyKey)!);
+    }
+    if (shouldSimulateFailure(input.simulateFailure)) {
+      return buildError(
+        500,
+        "Unable to submit stay extension request right now (simulated failure). Please retry.",
+      );
+    }
+
+    if (resident.residentStatus !== "ACTIVE") {
+      return buildError(
+        409,
+        `Stay extension requests require an Active checked-in stay (current status: ${resident.residentStatus}).`,
+      );
+    }
+
+    const linkedBooking = resident.sourceBookingId
+      ? runtimeBookings.find(
+          (b) => b.id === resident.sourceBookingId && b.propertyId === property.id,
+        )
+      : undefined;
+    if (!linkedBooking || linkedBooking.bookingStatus !== "CHECKED_IN") {
+      return buildError(
+        422,
+        "Stay extension requires an active Checked-In booking linked to your stay.",
+      );
+    }
+
+    const moveOutConflict = evaluateRenewalMoveOutConflict(resident, linkedBooking);
+    if (moveOutConflict.hasConflict) {
+      return buildError(
+        409,
+        moveOutConflict.conflictMessage ??
+          "Existing move-out or checkout state blocks stay extension.",
+      );
+    }
+
+    const existingPending = runtimeResidentRenewalRequests.find(
+      (r) =>
+        r.residentId === resident.id &&
+        r.propertyId === property.id &&
+        r.status === "PENDING_OWNER_REVIEW",
+    );
+    if (existingPending) {
+      return buildError(
+        409,
+        `A stay extension request (${existingPending.requestReference}) is already awaiting Owner review.`,
+      );
+    }
+
+    const currentEndDate =
+      linkedBooking.expectedMoveOutDate ?? resident.expectedMoveOutDate;
+    if (!currentEndDate || !isValidCalendarIsoDate(currentEndDate)) {
+      return buildError(
+        422,
+        "Your current booking does not have a valid planned end date to extend from.",
+      );
+    }
+
+    const cleanNewEndDate = input.requestedNewEndDate.trim();
+    if (!isValidCalendarIsoDate(cleanNewEndDate)) {
+      return buildError(422, "Provide a valid requested end date (YYYY-MM-DD).", {
+        requestedNewEndDate: ["Enter a valid calendar date (YYYY-MM-DD)."],
+      });
+    }
+    if (cleanNewEndDate <= currentEndDate) {
+      return buildError(
+        422,
+        `Requested new end date must be strictly after your current stay end date (${currentEndDate}).`,
+        {
+          requestedNewEndDate: [
+            `Select a date after ${currentEndDate}.`,
+          ],
+        },
+      );
+    }
+
+    const additionalDays = computeCalendarDaysBetween(
+      currentEndDate,
+      cleanNewEndDate,
+    );
+    const monthlyRent = linkedBooking.pricing.monthlyRent ?? resident.monthlyRent;
+    const estimate = calculateRenewalEstimate(monthlyRent, additionalDays);
+    const now = new Date().toISOString();
+    const requestReference = nextSequenceRef(
+      runtimeResidentRenewalRequests.map((r) => r.requestReference),
+      "REN",
+    );
+
+    const record: ResidentRenewalRequestDto = {
+      id: `ren_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      requestReference,
+      orgId: property.orgId,
+      residentId: resident.id,
+      residentReference: resident.residentReference,
+      propertyId: property.id,
+      bookingId: linkedBooking.id,
+      bookingReference: linkedBooking.bookingReference,
+      previousEndDate: currentEndDate,
+      requestedNewEndDate: cleanNewEndDate,
+      additionalDays,
+      monthlyRentSnapshot: monthlyRent,
+      estimatedExtensionAmount: estimate.estimatedAmount,
+      estimateDisclaimer: RENEWAL_ESTIMATE_DISCLAIMER,
+      residentNote: input.note?.trim() || undefined,
+      status: "PENDING_OWNER_REVIEW",
+      createdAtIso: now,
+      isDemoMock: true,
+    };
+
+    // Important: NEVER mutate booking dates, payments, or bed occupancy on submission!
+    runtimeResidentRenewalRequests.unshift(record);
+    resident.activityLog.unshift({
+      id: `res_act_ren_${Date.now()}`,
+      timestampIso: now,
+      actorLabel: `${resident.fullName} (Resident Portal)`,
+      action: `Submitted stay extension request ${requestReference} for owner review`,
+      note: `Requested extension from ${currentEndDate} to ${cleanNewEndDate} (+${additionalDays} days).`,
+    });
+    resident.updatedAtIso = now;
+
+    persistRuntimeRenewalRequests();
+    persistRuntimeResidents();
+
+    const safeDto = toResidentSafeRenewalRequest(record);
+    if (input.idempotencyKey) {
+      processedRenewalMutations.set(input.idempotencyKey, cloneData(safeDto));
+    }
+    return buildSuccess(safeDto);
+  }
+
+  async cancelPendingRenewalRequest(
+    requestId: string,
+  ): Promise<ApiResponse<ResidentRenewalRequestDto>> {
+    const auth = resolveAuthenticatedResident();
+    if (!auth.ok) return buildError(auth.status, auth.message);
+    const { resident, property } = auth;
+
+    const req = runtimeResidentRenewalRequests.find(
+      (r) => r.id === requestId.trim(),
+    );
+    if (!req) return buildError(404, "Stay renewal request not found.");
+    if (req.residentId !== resident.id || req.propertyId !== property.id) {
+      return buildError(
+        403,
+        "Not authorized to withdraw another resident's stay renewal request.",
+      );
+    }
+    if (req.status !== "PENDING_OWNER_REVIEW") {
+      return buildError(
+        409,
+        `Only pending stay extension requests can be withdrawn (current status: ${req.status}).`,
+      );
+    }
+
+    req.status = "WITHDRAWN";
+    persistRuntimeRenewalRequests();
+    return buildSuccess(toResidentSafeRenewalRequest(req));
+  }
+
   async getPaymentsWorkspace(): Promise<ApiResponse<ResidentPaymentsWorkspaceDto>> {
     const auth = resolveAuthenticatedResident();
     if (!auth.ok) return buildError(auth.status, auth.message);
@@ -748,7 +970,12 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     const { resident, property } = auth;
 
     const categoryOptions = runtimeMasters
-      .filter((m) => m.group === "SERVICE_CATEGORY" && m.isActive)
+      .filter(
+        (m) =>
+          m.orgId === property.orgId &&
+          m.group === "SERVICE_CATEGORY" &&
+          m.isActive,
+      )
       .sort((a, b) => a.sortOrder - b.sortOrder);
 
     const requests = runtimeServiceRequests
@@ -831,6 +1058,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     }
     const categoryMaster = runtimeMasters.find(
       (m) =>
+        m.orgId === property.orgId &&
         m.group === "SERVICE_CATEGORY" &&
         m.isActive &&
         m.code === input.categoryCode.trim(),
@@ -864,6 +1092,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     const created: OwnerServiceRequestDto = {
       id: srId,
       requestReference,
+      orgId: property.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -1160,6 +1389,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     const reqRecord: ResidentMealRequestDto = {
       id: `mrq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       requestReference,
+      orgId: property.orgId,
       residentId: resident.id,
       residentReference: resident.residentReference,
       residentName: resident.fullName,
