@@ -38,7 +38,7 @@ import {
 import type {
   DynamicMasterCategorySummaryDto,
   OwnerDashboardSummaryDto,
-  RoomCatalogItemDto,
+  OwnerPhysicalRoomDto,
 } from "@/types/entities";
 import { useOwnerContext } from "./owner-context";
 
@@ -46,7 +46,7 @@ export default function OwnerAdminPage() {
   const { selectedPropertyId } = useOwnerContext();
 
   const [dashboard, setDashboard] = React.useState<OwnerDashboardSummaryDto | null>(null);
-  const [rooms, setRooms] = React.useState<RoomCatalogItemDto[]>([]);
+  const [rooms, setRooms] = React.useState<OwnerPhysicalRoomDto[]>([]);
   const [masterCategories, setMasterCategories] = React.useState<
     DynamicMasterCategorySummaryDto[]
   >([]);
@@ -82,7 +82,11 @@ export default function OwnerAdminPage() {
 
       const [dashRes, roomRes, masterRes] = await Promise.all([
         portalOverviewService.getOwnerDashboard(selectedPropertyId),
-        roomCatalogService.listPublicRooms({ propertyId: selectedPropertyId }),
+        roomCatalogService.listOwnerRooms({
+          propertyId: selectedPropertyId,
+          listingStatus: "PUBLISHED",
+          pageSize: 20,
+        }),
         masterService.listMasterCategories(),
       ]);
 
@@ -98,7 +102,7 @@ export default function OwnerAdminPage() {
       setErrorMessage(null);
       setDashboard(dashRes.data);
       setRequestId(dashRes.requestId);
-      if (roomRes.success) setRooms(roomRes.data);
+      if (roomRes.success) setRooms(roomRes.data.items);
       if (masterRes.success) setMasterCategories(masterRes.data);
       setIsLoading(false);
     }
@@ -109,7 +113,7 @@ export default function OwnerAdminPage() {
     };
   }, [selectedPropertyId, simulateError, refreshTick]);
 
-  const roomColumns: DataTableColumn<RoomCatalogItemDto>[] = [
+  const roomColumns: DataTableColumn<OwnerPhysicalRoomDto>[] = [
     {
       key: "roomNo",
       header: "Room",
@@ -125,7 +129,7 @@ export default function OwnerAdminPage() {
       header: "Configuration",
       renderCell: (row) => (
         <span>
-          {row.categoryLabel} · {row.coolingLabel}
+          {row.sharingLabel} · {row.coolingLabel}
         </span>
       ),
     },
@@ -134,7 +138,7 @@ export default function OwnerAdminPage() {
       header: "Beds",
       renderCell: (row) => (
         <span className="staynest-money font-medium">
-          {row.availableBedCount} / {row.beds.length} free
+          {row.bedSummary.availableBeds} / {row.bedSummary.totalBeds} free
         </span>
       ),
     },
@@ -148,9 +152,7 @@ export default function OwnerAdminPage() {
     {
       key: "status",
       header: "Listing",
-      renderCell: (row) => (
-        <StatusBadge status={row.published ? "PUBLISHED" : "DRAFT"} />
-      ),
+      renderCell: (row) => <StatusBadge status={row.listingStatus} />,
     },
   ];
 
@@ -430,16 +432,14 @@ export default function OwnerAdminPage() {
                                 {row.roomNo}
                               </p>
                               <p className="text-xs text-muted-foreground">
-                                {row.floorLabel} · {row.categoryLabel} · {row.coolingLabel}
+                                {row.floorLabel} · {row.sharingLabel} · {row.coolingLabel}
                               </p>
                             </div>
-                            <StatusBadge
-                              status={row.published ? "PUBLISHED" : "DRAFT"}
-                            />
+                            <StatusBadge status={row.listingStatus} />
                           </div>
                           <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs">
                             <span className="staynest-money font-medium text-muted-foreground">
-                              {row.availableBedCount} / {row.beds.length} free
+                              {row.bedSummary.availableBeds} / {row.bedSummary.totalBeds} free
                             </span>
                             <span className="staynest-money text-sm font-bold text-foreground">
                               {formatMoney(row.monthlyRent)} / mo

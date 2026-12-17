@@ -1188,6 +1188,7 @@ export function persistRuntimeOrganizations(): void {
 }
 
 export function persistRuntimeRooms(): void {
+  assertPersistenceHealthy("persistRuntimeRooms");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1199,6 +1200,7 @@ export function persistRuntimeRooms(): void {
 }
 
 export function persistRuntimeBookings(): void {
+  assertPersistenceHealthy("persistRuntimeBookings");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1210,6 +1212,7 @@ export function persistRuntimeBookings(): void {
 }
 
 export function persistRuntimeInquiries(): void {
+  assertPersistenceHealthy("persistRuntimeInquiries");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1224,6 +1227,7 @@ export function persistRuntimeInquiries(): void {
 }
 
 export function persistRuntimeResidents(): void {
+  assertPersistenceHealthy("persistRuntimeResidents");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1265,6 +1269,7 @@ export function persistRuntimeInventory(): void {
 }
 
 export function persistRuntimeFinance(): void {
+  assertPersistenceHealthy("persistRuntimeFinance");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1277,6 +1282,7 @@ export function persistRuntimeFinance(): void {
 }
 
 export function persistRuntimeServiceRequests(): void {
+  assertPersistenceHealthy("persistRuntimeServiceRequests");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1407,6 +1413,7 @@ export function persistRuntimeResidentSession(storageOverride?: StorageLike): vo
 }
 
 export function persistRuntimeResidentRequests(): void {
+  assertPersistenceHealthy("persistRuntimeResidentRequests");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1425,6 +1432,7 @@ export function persistRuntimeResidentRequests(): void {
 }
 
 export function persistRuntimeOnboardingRecords(): void {
+  assertPersistenceHealthy("persistRuntimeOnboardingRecords");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1439,6 +1447,7 @@ export function persistRuntimeOnboardingRecords(): void {
 }
 
 export function persistRuntimeRenewalRequests(): void {
+  assertPersistenceHealthy("persistRuntimeRenewalRequests");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1455,37 +1464,68 @@ export function persistRuntimeRenewalRequests(): void {
 export function getPropertyRoomCategoryOptions(
   property: PropertySummaryDto,
 ): OwnerRoomCategoryOptionDto[] {
+  const optionsById = new Map<string, OwnerRoomCategoryOptionDto>();
   const ext = MOCK_PROPERTY_DETAIL_EXTENSIONS[property.slug];
-  if (!ext) return [];
-  return ext.roomCategories.map((rc) => {
-    const sharingMaster = runtimeMasters.find(
-      (m) =>
-        m.orgId === property.orgId &&
-        m.group === "ROOM_CATEGORY" &&
-        m.label.toLowerCase() === rc.sharingLabel.toLowerCase(),
-    );
-    const coolingMaster = runtimeMasters.find(
-      (m) =>
-        m.orgId === property.orgId &&
-        m.group === "COOLING_TYPE" &&
-        m.label.toLowerCase() === rc.coolingLabel.toLowerCase(),
-    );
-    return {
-      id: rc.id,
+  if (ext) {
+    for (const rc of ext.roomCategories) {
+      const sharingMaster = runtimeMasters.find(
+        (m) =>
+          m.orgId === property.orgId &&
+          m.group === "ROOM_CATEGORY" &&
+          m.label.toLowerCase() === rc.sharingLabel.toLowerCase(),
+      );
+      const coolingMaster = runtimeMasters.find(
+        (m) =>
+          m.orgId === property.orgId &&
+          m.group === "COOLING_TYPE" &&
+          m.label.toLowerCase() === rc.coolingLabel.toLowerCase(),
+      );
+      optionsById.set(rc.id, {
+        id: rc.id,
+        orgId: property.orgId,
+        propertyId: property.id,
+        slug: rc.slug,
+        name: rc.name,
+        sharingCode: sharingMaster?.code ?? rc.sharingLabel.toUpperCase(),
+        sharingLabel: rc.sharingLabel,
+        coolingCode: coolingMaster?.code ?? (rc.coolingLabel === "AC" ? "AC" : "NON_AC"),
+        coolingLabel: rc.coolingLabel,
+        occupancyMode: rc.occupancyMode,
+        monthlyRent: rc.monthlyRent,
+        securityDeposit: rc.securityDeposit,
+        billingIntervalLabel: rc.billingIntervalLabel,
+      });
+    }
+  }
+
+  for (const room of runtimeRooms) {
+    if (room.orgId !== property.orgId || room.propertyId !== property.id) continue;
+    if (!room.roomCategoryId || optionsById.has(room.roomCategoryId)) continue;
+    const catName =
+      room.roomCategoryName?.trim() || `${room.categoryLabel} ${room.coolingLabel}`;
+    const occupancyMode = room.occupancyMode ?? "PER_BED";
+    optionsById.set(room.roomCategoryId, {
+      id: room.roomCategoryId,
       orgId: property.orgId,
       propertyId: property.id,
-      slug: rc.slug,
-      name: rc.name,
-      sharingCode: sharingMaster?.code ?? rc.sharingLabel.toUpperCase(),
-      sharingLabel: rc.sharingLabel,
-      coolingCode: coolingMaster?.code ?? (rc.coolingLabel === "AC" ? "AC" : "NON_AC"),
-      coolingLabel: rc.coolingLabel,
-      occupancyMode: rc.occupancyMode,
-      monthlyRent: rc.monthlyRent,
-      securityDeposit: rc.securityDeposit,
-      billingIntervalLabel: rc.billingIntervalLabel,
-    };
-  });
+      slug: catName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/(^-|-$)/g, ""),
+      name: catName,
+      sharingCode: room.categoryCode,
+      sharingLabel: room.categoryLabel,
+      coolingCode: room.coolingCode,
+      coolingLabel: room.coolingLabel,
+      occupancyMode,
+      monthlyRent: room.monthlyRent,
+      securityDeposit: room.depositAmount,
+      billingIntervalLabel:
+        occupancyMode === "EXCLUSIVE_ROOM" ? "per room / month" : "per bed / month",
+    });
+  }
+
+  return [...optionsById.values()];
 }
 
 export function recalculateRoomAvailableCount(room: RoomCatalogItemDto): void {

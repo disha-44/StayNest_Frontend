@@ -6,7 +6,6 @@ import {
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
 import { getAllowedResidentTransitions } from "@/lib/validations/resident";
-import { MOCK_PROPERTIES, MOCK_SESSIONS } from "@/mock/data/seed";
 import {
   getPropertyRoomCategoryOptions,
   hydrateRuntimeStore,
@@ -39,6 +38,16 @@ import {
   evaluateRenewalAvailability,
   evaluateRenewalMoveOutConflict,
 } from "@/mock/repositories/renewal-helpers";
+import {
+  executeWithStoreRollback,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  canCallerAccessProperty,
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
 import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
   CancelOwnerCheckoutInput,
@@ -85,36 +94,39 @@ import type {
 } from "@/types/entities";
 
 const OPEN_ENDED_SENTINEL = "9999-12-31";
-const processedResidentMutations = new Map<string, OwnerResidentDto>();
-const processedMoveOutReviewMutations = new Map<
-  string,
-  OwnerResidentMoveOutRequestViewDto
->();
-const processedCheckoutMutations = new Map<string, OwnerCheckoutSummaryItemDto>();
-const processedOnboardingCheckInMutations = new Map<
-  string,
-  OwnerOnboardingSummaryItemDto
->();
-const processedRenewalReviewMutations = new Map<
-  string,
-  OwnerRenewalRequestViewDto
->();
+const residentMutationIdempotency = new TenantIdempotencyCache<OwnerResidentDto>();
+const moveOutReviewIdempotency =
+  new TenantIdempotencyCache<OwnerResidentMoveOutRequestViewDto>();
+const checkoutMutationIdempotency =
+  new TenantIdempotencyCache<OwnerCheckoutSummaryItemDto>();
+const onboardingCheckInIdempotency =
+  new TenantIdempotencyCache<OwnerOnboardingSummaryItemDto>();
+const renewalReviewIdempotency =
+  new TenantIdempotencyCache<OwnerRenewalRequestViewDto>();
 
 function upsertOnboardingRecord(
+  orgId: string,
   bookingId: string,
   propertyId: string,
+  actorLabel?: string,
 ): OwnerOnboardingRecordDto {
   const booking = runtimeBookings.find(
-    (b) => b.id === bookingId && b.propertyId === propertyId,
+    (b) => b.orgId === orgId && b.id === bookingId && b.propertyId === propertyId,
   )!;
   const linkedResident = runtimeResidents.find(
-    (r) => r.sourceBookingId === booking.id && r.propertyId === propertyId,
+    (r) =>
+      r.orgId === orgId &&
+      r.sourceBookingId === booking.id &&
+      r.propertyId === propertyId,
   );
   let existing = runtimeOnboardingRecords.find(
-    (o) => o.bookingId === booking.id && o.propertyId === propertyId,
+    (o) =>
+      o.orgId === orgId &&
+      o.bookingId === booking.id &&
+      o.propertyId === propertyId,
   );
   if (!existing) {
-    existing = getOrCreateOnboardingRecord(booking, linkedResident);
+    existing = getOrCreateOnboardingRecord(booking, linkedResident, actorLabel);
     runtimeOnboardingRecords.unshift(existing);
   }
   return existing;
@@ -211,6 +223,7 @@ function buildCheckoutFinancialSummary(
 
   const linkedBooking = runtimeBookings.find(
     (b) =>
+      b.orgId === resident.orgId &&
       b.propertyId === resident.propertyId &&
       ((resident.sourceBookingId && b.id === resident.sourceBookingId) ||
         (resident.sourceBookingReference &&
@@ -219,6 +232,7 @@ function buildCheckoutFinancialSummary(
 
   const matchingPayments = runtimePayments.filter(
     (p) =>
+      p.orgId === resident.orgId &&
       p.propertyId === resident.propertyId &&
       (p.residentId === resident.id ||
         (linkedBooking && p.bookingId === linkedBooking.id)),
@@ -294,6 +308,7 @@ function buildCheckoutFinancialSummary(
 function evaluateMoveOutRequestCheckout(
   req: ResidentMoveOutRequestDto,
   resident: OwnerResidentDto | undefined,
+  caller?: VerifiedCallerContext,
 ): {
   isEligible: boolean;
   blockers: string[];
@@ -305,14 +320,14 @@ function evaluateMoveOutRequestCheckout(
     "MISSING";
   let room: RoomCatalogItemDto | undefined;
 
-  if (!resident) {
+  if (!resident || resident.orgId !== req.orgId) {
     blockers.push("Associated resident record could not be found.");
     return { isEligible: false, blockers, bedCurrentState, room };
   }
 
-  if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(resident.propertyId)) {
+  if (caller && !canCallerAccessProperty(caller, resident.propertyId)) {
     blockers.push(
-      "Owner account is not authorized to manage checkout for this property.",
+      "Active account is not authorized to manage checkout for this property.",
     );
   }
 
@@ -350,7 +365,10 @@ function evaluateMoveOutRequestCheckout(
     blockers.push("Resident has no assigned physical room in inventory.");
   } else {
     room = runtimeRooms.find(
-      (r) => r.id === resident.assignedRoomId && r.propertyId === resident.propertyId,
+      (r) =>
+        r.orgId === resident.orgId &&
+        r.id === resident.assignedRoomId &&
+        r.propertyId === resident.propertyId,
     );
     if (!room) {
       bedCurrentState = "MISSING";
@@ -403,9 +421,13 @@ function evaluateMoveOutRequestCheckout(
 function buildCheckoutSummaryItem(
   req: ResidentMoveOutRequestDto,
   propertyName: string,
+  caller?: VerifiedCallerContext,
 ): OwnerCheckoutSummaryItemDto {
   const resident = runtimeResidents.find(
-    (r) => r.id === req.residentId && r.propertyId === req.propertyId,
+    (r) =>
+      r.orgId === req.orgId &&
+      r.id === req.residentId &&
+      r.propertyId === req.propertyId,
   );
   const meta = req.checkoutMetadata;
   const fallbackStatus: OwnerCheckoutStatus =
@@ -415,7 +437,7 @@ function buildCheckoutSummaryItem(
   const checklist = normalizeCheckoutChecklist(
     meta?.checklist ?? createEmptyCheckoutChecklist(),
   );
-  const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+  const evaluation = evaluateMoveOutRequestCheckout(req, resident, caller);
 
   return {
     requestId: req.id,
@@ -512,7 +534,10 @@ function isResidentHoldingBed(status: OwnerResidentStatus): boolean {
 function releaseBedForManualResident(resident: OwnerResidentDto): void {
   if (!resident.assignedRoomId) return;
   const room = runtimeRooms.find(
-    (r) => r.id === resident.assignedRoomId && r.propertyId === resident.propertyId,
+    (r) =>
+      r.orgId === resident.orgId &&
+      r.id === resident.assignedRoomId &&
+      r.propertyId === resident.propertyId,
   );
   if (!room) return;
 
@@ -538,7 +563,10 @@ function applyBedStateForManualResident(
 ): void {
   if (!resident.assignedRoomId) return;
   const room = runtimeRooms.find(
-    (r) => r.id === resident.assignedRoomId && r.propertyId === resident.propertyId,
+    (r) =>
+      r.orgId === resident.orgId &&
+      r.id === resident.assignedRoomId &&
+      r.propertyId === resident.propertyId,
   );
   if (!room) return;
 
@@ -559,6 +587,7 @@ function applyBedStateForManualResident(
 }
 
 function validateManualRoomBedAllocation({
+  orgId,
   propertyId,
   occupancyMode,
   assignedRoomId,
@@ -567,6 +596,7 @@ function validateManualRoomBedAllocation({
   expectedMoveOutDate,
   excludeResidentId,
 }: {
+  orgId: string;
   propertyId: string;
   occupancyMode: "PER_BED" | "EXCLUSIVE_ROOM";
   assignedRoomId?: string;
@@ -592,7 +622,7 @@ function validateManualRoomBedAllocation({
   }
 
   const room = runtimeRooms.find(
-    (r) => r.id === assignedRoomId && r.propertyId === propertyId,
+    (r) => r.orgId === orgId && r.id === assignedRoomId && r.propertyId === propertyId,
   );
   if (!room) {
     return {
@@ -622,6 +652,7 @@ function validateManualRoomBedAllocation({
 
     const bookingConflict = runtimeBookings.find(
       (b) =>
+        b.orgId === orgId &&
         b.propertyId === propertyId &&
         (b.bookingStatus === "PENDING" ||
           b.bookingStatus === "CONFIRMED" ||
@@ -643,6 +674,7 @@ function validateManualRoomBedAllocation({
     const residentConflict = runtimeResidents.find(
       (r) =>
         r.id !== excludeResidentId &&
+        r.orgId === orgId &&
         r.propertyId === propertyId &&
         isResidentHoldingBed(r.residentStatus) &&
         r.assignedRoomId === room.id &&
@@ -707,6 +739,7 @@ function validateManualRoomBedAllocation({
 
   const bookingConflict = runtimeBookings.find(
     (b) =>
+      b.orgId === orgId &&
       b.propertyId === propertyId &&
       (b.bookingStatus === "PENDING" ||
         b.bookingStatus === "CONFIRMED" ||
@@ -731,6 +764,7 @@ function validateManualRoomBedAllocation({
   const residentConflict = runtimeResidents.find(
     (r) =>
       r.id !== excludeResidentId &&
+      r.orgId === orgId &&
       r.propertyId === propertyId &&
       isResidentHoldingBed(r.residentStatus) &&
       r.assignedRoomId === room.id &&
@@ -764,19 +798,25 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentListResultDto>> {
     hydrateRuntimeStore();
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: params.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: `Property "${params.propertyId}" was not found.`,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
+    const { caller, property } = access.data;
     const scopedResidents = runtimeResidents.filter(
-      (r) => r.propertyId === params.propertyId,
+      (r) => r.orgId === caller.orgId && r.propertyId === property.id,
     );
 
     const today = getTodayIsoDate();
@@ -820,7 +860,8 @@ export class MockResidentRepository implements IResidentRepository {
     const eligibleBookings = runtimeBookings
       .filter(
         (b) =>
-          b.propertyId === params.propertyId &&
+          b.orgId === caller.orgId &&
+          b.propertyId === property.id &&
           (b.bookingStatus === "CONFIRMED" || b.bookingStatus === "CHECKED_IN") &&
           !linkedBookingIds.has(b.id),
       )
@@ -925,14 +966,40 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentDto>> {
     hydrateRuntimeStore();
 
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     const resident = runtimeResidents.find(
-      (r) => r.id === residentId && r.propertyId === propertyId,
+      (r) => r.orgId === caller.orgId && r.id === residentId,
     );
     if (!resident) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
-          message: `Resident "${residentId}" was not found for this property.`,
+          message: "Resident record was not found for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (resident.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property resident access forbidden.",
         }),
         requestId: generateRequestId("RES"),
       };
@@ -941,14 +1008,17 @@ export class MockResidentRepository implements IResidentRepository {
     const enriched = cloneData(resident);
     if (enriched.sourceBookingId && !enriched.sourceInquiryReference) {
       const linkedBooking = runtimeBookings.find(
-        (b) => b.id === enriched.sourceBookingId && b.propertyId === propertyId,
+        (b) =>
+          b.orgId === caller.orgId &&
+          b.id === enriched.sourceBookingId &&
+          b.propertyId === property.id,
       );
       if (linkedBooking?.sourceInquiryReference) {
         enriched.sourceInquiryReference = linkedBooking.sourceInquiryReference;
       }
     }
 
-    return buildSuccess(enriched, { propertyId });
+    return buildSuccess(enriched, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async onboardResidentFromBooking(
@@ -956,9 +1026,38 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentDto>> {
     hydrateRuntimeStore();
 
-    if (input.idempotencyKey && processedResidentMutations.has(input.idempotencyKey)) {
-      const cached = processedResidentMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:onboard:${input.bookingId}`;
+    if (input.idempotencyKey) {
+      const cached = residentMutationIdempotency.get(
+        caller,
+        "onboardResidentFromBooking",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -972,25 +1071,23 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: `Property "${input.propertyId}" was not found.`,
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
     const booking = runtimeBookings.find(
-      (b) => b.id === input.bookingId && b.propertyId === input.propertyId,
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId,
     );
     if (!booking) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Linked booking was not found for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (booking.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property resident onboarding is forbidden.",
         }),
         requestId: generateRequestId("RES"),
       };
@@ -1010,7 +1107,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const duplicateResident = runtimeResidents.find(
-      (r) => r.sourceBookingId === booking.id && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.sourceBookingId === booking.id &&
+        r.propertyId === property.id,
     );
     if (duplicateResident) {
       return {
@@ -1088,7 +1188,7 @@ export class MockResidentRepository implements IResidentRepository {
     const newResident: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
       residentReference: generateResidentRef(),
-      orgId: property.orgId,
+      orgId: caller.orgId,
       origin: "BOOKING",
       propertyId: property.id,
       propertyName: property.name,
@@ -1125,7 +1225,7 @@ export class MockResidentRepository implements IResidentRepository {
         {
           id: `res_act_${Date.now().toString(36)}_1`,
           timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
+          actorLabel: caller.actorLabel,
           action: `Onboarded from booking ${booking.bookingReference}`,
           toStatus: initialStatus,
           note:
@@ -1139,13 +1239,33 @@ export class MockResidentRepository implements IResidentRepository {
       isDemoMock: true,
     };
 
-    runtimeResidents.unshift(newResident);
-    if (input.idempotencyKey) {
-      processedResidentMutations.set(input.idempotencyKey, cloneData(newResident));
+    try {
+      executeWithStoreRollback([snapshotArrayStore(runtimeResidents)], () => {
+        runtimeResidents.unshift(newResident);
+        persistRuntimeResidents();
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save resident onboarding due to a persistence failure. No changes were committed.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
-    persistRuntimeResidents();
 
-    return buildSuccess(newResident, { propertyId: property.id });
+    if (input.idempotencyKey) {
+      residentMutationIdempotency.set(
+        caller,
+        "onboardResidentFromBooking",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(newResident),
+      );
+    }
+
+    return buildSuccess(newResident, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async saveOwnerResident(
@@ -1153,9 +1273,38 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentDto>> {
     hydrateRuntimeStore();
 
-    if (input.idempotencyKey && processedResidentMutations.has(input.idempotencyKey)) {
-      const cached = processedResidentMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:save:${input.id ?? "create"}`;
+    if (input.idempotencyKey) {
+      const cached = residentMutationIdempotency.get(
+        caller,
+        "saveOwnerResident",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -1164,17 +1313,6 @@ export class MockResidentRepository implements IResidentRepository {
         error: createApiErrorDetail(500, {
           message:
             "Simulated resident record save failure. Entered data has been preserved — please retry.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: `Property "${input.propertyId}" was not found.`,
         }),
         requestId: generateRequestId("RES"),
       };
@@ -1216,13 +1354,22 @@ export class MockResidentRepository implements IResidentRepository {
 
     if (input.id) {
       const existing = runtimeResidents.find(
-        (r) => r.id === input.id && r.propertyId === input.propertyId,
+        (r) => r.orgId === caller.orgId && r.id === input.id,
       );
       if (!existing) {
         return {
           success: false,
           error: createApiErrorDetail(404, {
-            message: `Resident "${input.id}" was not found in this property.`,
+            message: "Resident record was not found in this property.",
+          }),
+          requestId: generateRequestId("RES"),
+        };
+      }
+      if (existing.propertyId !== property.id) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "Cross-property resident edit forbidden.",
           }),
           requestId: generateRequestId("RES"),
         };
@@ -1254,38 +1401,65 @@ export class MockResidentRepository implements IResidentRepository {
 
       // Booking-linked residents preserve historical booking room, bed, dates, and pricing
       if (existing.origin === "BOOKING") {
-        existing.fullName = fullName;
-        existing.phone = phone;
-        existing.email = email;
-        existing.dateOfBirth = input.dateOfBirth?.trim() || undefined;
-        existing.permanentAddress = input.permanentAddress?.trim() || undefined;
-        existing.emergencyContact = {
-          name: emergencyName,
-          phone: emergencyPhone,
-          relation: input.emergencyContactRelation?.trim() || undefined,
-        };
-        if (
-          existing.residentStatus !== "MOVED_OUT" &&
-          existing.residentStatus !== "CANCELLED" &&
-          existing.residentStatus !== "INACTIVE"
-        ) {
-          existing.expectedMoveOutDate = expectedOut;
+        let updatedExisting: OwnerResidentDto | undefined;
+        try {
+          executeWithStoreRollback([snapshotArrayStore(runtimeResidents)], () => {
+            const live = runtimeResidents.find(
+              (r) => r.orgId === caller.orgId && r.id === existing.id,
+            )!;
+            live.fullName = fullName;
+            live.phone = phone;
+            live.email = email;
+            live.dateOfBirth = input.dateOfBirth?.trim() || undefined;
+            live.permanentAddress = input.permanentAddress?.trim() || undefined;
+            live.emergencyContact = {
+              name: emergencyName,
+              phone: emergencyPhone,
+              relation: input.emergencyContactRelation?.trim() || undefined,
+            };
+            if (
+              live.residentStatus !== "MOVED_OUT" &&
+              live.residentStatus !== "CANCELLED" &&
+              live.residentStatus !== "INACTIVE"
+            ) {
+              live.expectedMoveOutDate = expectedOut;
+            }
+            live.notes = input.notes?.trim() || undefined;
+            live.updatedAtIso = nowIso;
+            live.activityLog.push({
+              id: `res_act_${Date.now().toString(36)}_${live.activityLog.length + 1}`,
+              timestampIso: nowIso,
+              actorLabel: caller.actorLabel,
+              action: "Resident profile details updated",
+              note: "Historical booking allocation & financial terms remained locked.",
+            });
+            persistRuntimeResidents();
+            updatedExisting = live;
+          });
+        } catch {
+          return {
+            success: false,
+            error: createApiErrorDetail(500, {
+              message:
+                "Unable to save resident profile due to a persistence failure. No changes were committed.",
+            }),
+            requestId: generateRequestId("RES"),
+          };
         }
-        existing.notes = input.notes?.trim() || undefined;
-        existing.updatedAtIso = nowIso;
-        existing.activityLog.push({
-          id: `res_act_${Date.now().toString(36)}_${existing.activityLog.length + 1}`,
-          timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
-          action: "Resident profile details updated",
-          note: "Historical booking allocation & financial terms remained locked.",
-        });
 
-        if (input.idempotencyKey) {
-          processedResidentMutations.set(input.idempotencyKey, cloneData(existing));
+        if (input.idempotencyKey && updatedExisting) {
+          residentMutationIdempotency.set(
+            caller,
+            "saveOwnerResident",
+            scopeKey,
+            input.idempotencyKey,
+            cloneData(updatedExisting),
+          );
         }
-        persistRuntimeResidents();
-        return buildSuccess(existing, { propertyId: property.id });
+        return buildSuccess(updatedExisting!, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+        });
       }
 
       // Manual resident update
@@ -1310,12 +1484,12 @@ export class MockResidentRepository implements IResidentRepository {
         nextRoomId !== existing.assignedRoomId ||
         nextBedId !== existing.assignedBedId;
 
-      let resolvedRoomNo = existing.assignedRoomNo;
-      let resolvedBedLabel = existing.assignedBedLabel;
-      let resolvedBedCode = existing.assignedBedCode;
-
+      let allocationCheckResult:
+        | ReturnType<typeof validateManualRoomBedAllocation>
+        | undefined;
       if (allocationChanged && isResidentHoldingBed(existing.residentStatus)) {
-        const allocationCheck = validateManualRoomBedAllocation({
+        allocationCheckResult = validateManualRoomBedAllocation({
+          orgId: caller.orgId,
           propertyId: property.id,
           occupancyMode: selectedCat.occupancyMode,
           assignedRoomId: nextRoomId,
@@ -1324,84 +1498,120 @@ export class MockResidentRepository implements IResidentRepository {
           expectedMoveOutDate: expectedOut,
           excludeResidentId: existing.id,
         });
-        if (!allocationCheck.ok) {
+        if (!allocationCheckResult.ok) {
           return {
             success: false,
-            error: createApiErrorDetail(allocationCheck.status, {
-              message: allocationCheck.message,
-              fieldErrors: allocationCheck.fieldErrors,
+            error: createApiErrorDetail(allocationCheckResult.status, {
+              message: allocationCheckResult.message,
+              fieldErrors: allocationCheckResult.fieldErrors,
             }),
             requestId: generateRequestId("RES"),
           };
         }
+      }
 
-        // Release old bed before assigning new bed
-        releaseBedForManualResident(existing);
-        existing.assignedRoomId = allocationCheck.room?.id;
-        existing.assignedRoomNo = allocationCheck.room?.roomNo;
-        existing.assignedBedId = allocationCheck.bed?.id;
-        existing.assignedBedLabel = allocationCheck.bedLabel;
-        existing.assignedBedCode = allocationCheck.bed?.bedCode;
-        resolvedRoomNo = existing.assignedRoomNo;
-        resolvedBedLabel = existing.assignedBedLabel;
-        resolvedBedCode = existing.assignedBedCode;
+      let updatedManual: OwnerResidentDto | undefined;
+      try {
+        executeWithStoreRollback(
+          [
+            snapshotArrayStore(runtimeRooms),
+            snapshotArrayStore(runtimeResidents),
+          ],
+          () => {
+            const live = runtimeResidents.find(
+              (r) => r.orgId === caller.orgId && r.id === existing.id,
+            )!;
+            let resolvedRoomNo = live.assignedRoomNo;
+            let resolvedBedLabel = live.assignedBedLabel;
+            let resolvedBedCode = live.assignedBedCode;
 
-        applyBedStateForManualResident(
-          {
-            ...existing,
-            occupancyMode: selectedCat.occupancyMode,
+            if (allocationChanged && allocationCheckResult?.ok) {
+              releaseBedForManualResident(live);
+              live.assignedRoomId = allocationCheckResult.room?.id;
+              live.assignedRoomNo = allocationCheckResult.room?.roomNo;
+              live.assignedBedId = allocationCheckResult.bed?.id;
+              live.assignedBedLabel = allocationCheckResult.bedLabel;
+              live.assignedBedCode = allocationCheckResult.bed?.bedCode;
+              resolvedRoomNo = live.assignedRoomNo;
+              resolvedBedLabel = live.assignedBedLabel;
+              resolvedBedCode = live.assignedBedCode;
+
+              applyBedStateForManualResident(
+                {
+                  ...live,
+                  occupancyMode: selectedCat.occupancyMode,
+                },
+                live.residentStatus === "RESERVED" ? "HELD" : "OCCUPIED",
+              );
+              persistRuntimeRooms();
+            }
+
+            live.fullName = fullName;
+            live.phone = phone;
+            live.email = email;
+            live.dateOfBirth = input.dateOfBirth?.trim() || undefined;
+            live.permanentAddress = input.permanentAddress?.trim() || undefined;
+            live.emergencyContact = {
+              name: emergencyName,
+              phone: emergencyPhone,
+              relation: input.emergencyContactRelation?.trim() || undefined,
+            };
+            live.roomCategoryId = selectedCat.id;
+            live.roomCategoryName = selectedCat.name;
+            live.occupancyMode = selectedCat.occupancyMode;
+            live.sharingLabel = selectedCat.sharingLabel;
+            live.assignedRoomNo = resolvedRoomNo;
+            live.assignedBedLabel = resolvedBedLabel;
+            live.assignedBedCode = resolvedBedCode;
+            live.expectedMoveOutDate = expectedOut;
+            if (Number.isFinite(input.monthlyRent) && input.monthlyRent > 0) {
+              live.monthlyRent = Math.round(input.monthlyRent);
+            }
+            if (
+              input.securityDeposit !== undefined &&
+              Number.isFinite(input.securityDeposit) &&
+              input.securityDeposit >= 0
+            ) {
+              live.securityDeposit = Math.round(input.securityDeposit);
+            }
+            live.notes = input.notes?.trim() || undefined;
+            live.updatedAtIso = nowIso;
+            live.activityLog.push({
+              id: `res_act_${Date.now().toString(36)}_${live.activityLog.length + 1}`,
+              timestampIso: nowIso,
+              actorLabel: caller.actorLabel,
+              action: allocationChanged
+                ? "Resident details & room assignment updated"
+                : "Resident details updated",
+            });
+            persistRuntimeResidents();
+            updatedManual = live;
           },
-          existing.residentStatus === "RESERVED" ? "HELD" : "OCCUPIED",
         );
-        persistRuntimeRooms();
+      } catch {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Unable to update manual resident due to a persistence failure. Room and resident changes were rolled back.",
+          }),
+          requestId: generateRequestId("RES"),
+        };
       }
 
-      existing.fullName = fullName;
-      existing.phone = phone;
-      existing.email = email;
-      existing.dateOfBirth = input.dateOfBirth?.trim() || undefined;
-      existing.permanentAddress = input.permanentAddress?.trim() || undefined;
-      existing.emergencyContact = {
-        name: emergencyName,
-        phone: emergencyPhone,
-        relation: input.emergencyContactRelation?.trim() || undefined,
-      };
-      existing.roomCategoryId = selectedCat.id;
-      existing.roomCategoryName = selectedCat.name;
-      existing.occupancyMode = selectedCat.occupancyMode;
-      existing.sharingLabel = selectedCat.sharingLabel;
-      existing.assignedRoomId = allocationChanged ? existing.assignedRoomId : existing.assignedRoomId;
-      existing.assignedRoomNo = resolvedRoomNo;
-      existing.assignedBedId = allocationChanged ? existing.assignedBedId : existing.assignedBedId;
-      existing.assignedBedLabel = resolvedBedLabel;
-      existing.assignedBedCode = resolvedBedCode;
-      existing.expectedMoveOutDate = expectedOut;
-      if (Number.isFinite(input.monthlyRent) && input.monthlyRent > 0) {
-        existing.monthlyRent = Math.round(input.monthlyRent);
+      if (input.idempotencyKey && updatedManual) {
+        residentMutationIdempotency.set(
+          caller,
+          "saveOwnerResident",
+          scopeKey,
+          input.idempotencyKey,
+          cloneData(updatedManual),
+        );
       }
-      if (
-        input.securityDeposit !== undefined &&
-        Number.isFinite(input.securityDeposit) &&
-        input.securityDeposit >= 0
-      ) {
-        existing.securityDeposit = Math.round(input.securityDeposit);
-      }
-      existing.notes = input.notes?.trim() || undefined;
-      existing.updatedAtIso = nowIso;
-      existing.activityLog.push({
-        id: `res_act_${Date.now().toString(36)}_${existing.activityLog.length + 1}`,
-        timestampIso: nowIso,
-        actorLabel: "Vikram Chatterjee (Owner)",
-        action: allocationChanged
-          ? "Resident details & room assignment updated"
-          : "Resident details updated",
+      return buildSuccess(updatedManual!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
       });
-
-      if (input.idempotencyKey) {
-        processedResidentMutations.set(input.idempotencyKey, cloneData(existing));
-      }
-      persistRuntimeResidents();
-      return buildSuccess(existing, { propertyId: property.id });
     }
 
     // Create new Manual Resident
@@ -1467,6 +1677,7 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const allocationCheck = validateManualRoomBedAllocation({
+      orgId: caller.orgId,
       propertyId: property.id,
       occupancyMode: roomCategory.occupancyMode,
       assignedRoomId: input.assignedRoomId,
@@ -1489,7 +1700,7 @@ export class MockResidentRepository implements IResidentRepository {
     const created: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
       residentReference: generateResidentRef(),
-      orgId: property.orgId,
+      orgId: caller.orgId,
       origin: "MANUAL",
       propertyId: property.id,
       propertyName: property.name,
@@ -1524,7 +1735,7 @@ export class MockResidentRepository implements IResidentRepository {
         {
           id: `res_act_${Date.now().toString(36)}_1`,
           timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
+          actorLabel: caller.actorLabel,
           action:
             initialStatus === "ACTIVE"
               ? "Manual resident check-in created"
@@ -1540,21 +1751,47 @@ export class MockResidentRepository implements IResidentRepository {
       isDemoMock: true,
     };
 
-    if (created.assignedRoomId) {
-      applyBedStateForManualResident(
-        created,
-        initialStatus === "ACTIVE" ? "OCCUPIED" : "HELD",
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeResidents),
+        ],
+        () => {
+          if (created.assignedRoomId) {
+            applyBedStateForManualResident(
+              created,
+              initialStatus === "ACTIVE" ? "OCCUPIED" : "HELD",
+            );
+            persistRuntimeRooms();
+          }
+
+          runtimeResidents.unshift(created);
+          persistRuntimeResidents();
+        },
       );
-      persistRuntimeRooms();
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save manual resident due to a persistence failure. Room allocation and resident changes were rolled back.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
 
-    runtimeResidents.unshift(created);
     if (input.idempotencyKey) {
-      processedResidentMutations.set(input.idempotencyKey, cloneData(created));
+      residentMutationIdempotency.set(
+        caller,
+        "saveOwnerResident",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(created),
+      );
     }
-    persistRuntimeResidents();
 
-    return buildSuccess(created, { propertyId: property.id });
+    return buildSuccess(created, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async recordMoveOutNotice(
@@ -1562,9 +1799,38 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentDto>> {
     hydrateRuntimeStore();
 
-    if (input.idempotencyKey && processedResidentMutations.has(input.idempotencyKey)) {
-      const cached = processedResidentMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:notice:${input.residentId}`;
+    if (input.idempotencyKey) {
+      const cached = residentMutationIdempotency.get(
+        caller,
+        "recordMoveOutNotice",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -1579,13 +1845,22 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === input.residentId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.residentId,
     );
     if (!resident) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
-          message: `Resident "${input.residentId}" was not found for this property.`,
+          message: "Resident record was not found for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (resident.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property notice update forbidden.",
         }),
         requestId: generateRequestId("RES"),
       };
@@ -1645,28 +1920,55 @@ export class MockResidentRepository implements IResidentRepository {
 
     const nowIso = new Date().toISOString();
     const prevStatus = resident.residentStatus;
-    resident.residentStatus = "NOTICE_PERIOD";
-    resident.expectedMoveOutDate = plannedOut;
-    resident.noticeDate = noticeDate;
-    resident.noticeReason = input.noticeReason?.trim() || undefined;
-    resident.updatedAtIso = nowIso;
-    resident.activityLog.push({
-      id: `res_act_${Date.now().toString(36)}_${resident.activityLog.length + 1}`,
-      timestampIso: nowIso,
-      actorLabel: "Vikram Chatterjee (Owner)",
-      action: "Move-out notice recorded",
-      fromStatus: prevStatus,
-      toStatus: "NOTICE_PERIOD",
-      note: `Planned move-out: ${plannedOut}. Assigned bed stays Occupied until check-out completion.`,
-    });
-
-    // CRITICAL INVARIANT: Recording notice NEVER releases a bed in runtimeRooms.
-    if (input.idempotencyKey) {
-      processedResidentMutations.set(input.idempotencyKey, cloneData(resident));
+    let savedResident: OwnerResidentDto | undefined;
+    try {
+      executeWithStoreRollback([snapshotArrayStore(runtimeResidents)], () => {
+        const live = runtimeResidents.find(
+          (r) => r.orgId === caller.orgId && r.id === resident.id,
+        )!;
+        live.residentStatus = "NOTICE_PERIOD";
+        live.expectedMoveOutDate = plannedOut;
+        live.noticeDate = noticeDate;
+        live.noticeReason = input.noticeReason?.trim() || undefined;
+        live.updatedAtIso = nowIso;
+        live.activityLog.push({
+          id: `res_act_${Date.now().toString(36)}_${live.activityLog.length + 1}`,
+          timestampIso: nowIso,
+          actorLabel: caller.actorLabel,
+          action: "Move-out notice recorded",
+          fromStatus: prevStatus,
+          toStatus: "NOTICE_PERIOD",
+          note: `Planned move-out: ${plannedOut}. Assigned bed stays Occupied until check-out completion.`,
+        });
+        // CRITICAL INVARIANT: Recording notice NEVER releases a bed in runtimeRooms.
+        persistRuntimeResidents();
+        savedResident = live;
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save move-out notice due to a persistence failure. Resident stay status remains unchanged.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
-    persistRuntimeResidents();
 
-    return buildSuccess(resident, { propertyId: resident.propertyId });
+    if (input.idempotencyKey && savedResident) {
+      residentMutationIdempotency.set(
+        caller,
+        "recordMoveOutNotice",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(savedResident),
+      );
+    }
+
+    return buildSuccess(savedResident!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async transitionResidentStatus(
@@ -1674,19 +1976,57 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentDto>> {
     hydrateRuntimeStore();
 
-    if (input.idempotencyKey && processedResidentMutations.has(input.idempotencyKey)) {
-      const cached = processedResidentMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:status:${input.residentId}:${input.targetStatus}`;
+    if (input.idempotencyKey) {
+      const cached = residentMutationIdempotency.get(
+        caller,
+        "transitionResidentStatus",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === input.residentId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.residentId,
     );
     if (!resident) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
-          message: `Resident "${input.residentId}" was not found for this property.`,
+          message: "Resident record was not found for this property.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    if (resident.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property resident transition forbidden.",
         }),
         requestId: generateRequestId("RES"),
       };
@@ -1707,12 +2047,15 @@ export class MockResidentRepository implements IResidentRepository {
     // If completing move-out for a booking-linked resident, execute through the Booking Checkout workflow!
     if (input.targetStatus === "MOVED_OUT" && resident.sourceBookingId) {
       const linkedBooking = runtimeBookings.find(
-        (b) => b.id === resident.sourceBookingId && b.propertyId === resident.propertyId,
+        (b) =>
+          b.orgId === caller.orgId &&
+          b.id === resident.sourceBookingId &&
+          b.propertyId === property.id,
       );
       if (linkedBooking && linkedBooking.bookingStatus === "CHECKED_IN") {
         const bookingRepo = new MockBookingRepository();
         const checkoutResult = await bookingRepo.transitionBookingStatus({
-          propertyId: resident.propertyId,
+          propertyId: property.id,
           bookingId: linkedBooking.id,
           targetStatus: "CHECKED_OUT",
           note:
@@ -1730,11 +2073,22 @@ export class MockResidentRepository implements IResidentRepository {
           };
         }
 
-        const refreshed = runtimeResidents.find((r) => r.id === resident.id)!;
+        const refreshed = runtimeResidents.find(
+          (r) => r.orgId === caller.orgId && r.id === resident.id,
+        )!;
         if (input.idempotencyKey) {
-          processedResidentMutations.set(input.idempotencyKey, cloneData(refreshed));
+          residentMutationIdempotency.set(
+            caller,
+            "transitionResidentStatus",
+            scopeKey,
+            input.idempotencyKey,
+            cloneData(refreshed),
+          );
         }
-        return buildSuccess(refreshed, { propertyId: resident.propertyId });
+        return buildSuccess(refreshed, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+        });
       }
     }
 
@@ -1745,7 +2099,10 @@ export class MockResidentRepository implements IResidentRepository {
       resident.sourceBookingId
     ) {
       const linkedBooking = runtimeBookings.find(
-        (b) => b.id === resident.sourceBookingId && b.propertyId === resident.propertyId,
+        (b) =>
+          b.orgId === caller.orgId &&
+          b.id === resident.sourceBookingId &&
+          b.propertyId === property.id,
       );
       if (linkedBooking && linkedBooking.bookingStatus === "CONFIRMED") {
         return {
@@ -1758,36 +2115,23 @@ export class MockResidentRepository implements IResidentRepository {
       }
     }
 
-    const nowIso = new Date().toISOString();
-
     if (
-      input.targetStatus === "MOVED_OUT" ||
-      input.targetStatus === "CANCELLED"
+      input.targetStatus === "ACTIVE" &&
+      currentStatus === "RESERVED" &&
+      resident.origin === "MANUAL" &&
+      !resident.assignedRoomId
     ) {
-      if (resident.origin === "MANUAL" && resident.assignedRoomId) {
-        releaseBedForManualResident(resident);
-        persistRuntimeRooms();
-      }
-      if (input.targetStatus === "MOVED_OUT") {
-        resident.actualMoveOutDate = getTodayIsoDate();
-      }
-    } else if (input.targetStatus === "ACTIVE" && currentStatus === "RESERVED") {
-      if (resident.origin === "MANUAL" && !resident.assignedRoomId) {
-        return {
-          success: false,
-          error: createApiErrorDetail(409, {
-            message:
-              "Assign a physical room and bed via Edit Resident before checking in this manual resident.",
-          }),
-          requestId: generateRequestId("RES"),
-        };
-      }
-      if (resident.origin === "MANUAL" && resident.assignedRoomId) {
-        applyBedStateForManualResident(resident, "OCCUPIED");
-        persistRuntimeRooms();
-      }
+      return {
+        success: false,
+        error: createApiErrorDetail(409, {
+          message:
+            "Assign a physical room and bed via Edit Resident before checking in this manual resident.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
 
+    const nowIso = new Date().toISOString();
     const actionLabels: Record<OwnerResidentStatus, string> = {
       RESERVED: "Marked reserved",
       ACTIVE:
@@ -1800,24 +2144,77 @@ export class MockResidentRepository implements IResidentRepository {
       INACTIVE: "Resident record archived as Inactive",
     };
 
-    resident.residentStatus = input.targetStatus;
-    resident.updatedAtIso = nowIso;
-    resident.activityLog.push({
-      id: `res_act_${Date.now().toString(36)}_${resident.activityLog.length + 1}`,
-      timestampIso: nowIso,
-      actorLabel: "Vikram Chatterjee (Owner)",
-      action: actionLabels[input.targetStatus],
-      fromStatus: currentStatus,
-      toStatus: input.targetStatus,
-      note: input.note?.trim() || undefined,
-    });
+    let transitioned: OwnerResidentDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeResidents),
+        ],
+        () => {
+          const live = runtimeResidents.find(
+            (r) => r.orgId === caller.orgId && r.id === resident.id,
+          )!;
 
-    if (input.idempotencyKey) {
-      processedResidentMutations.set(input.idempotencyKey, cloneData(resident));
+          if (
+            input.targetStatus === "MOVED_OUT" ||
+            input.targetStatus === "CANCELLED"
+          ) {
+            if (live.origin === "MANUAL" && live.assignedRoomId) {
+              releaseBedForManualResident(live);
+              persistRuntimeRooms();
+            }
+            if (input.targetStatus === "MOVED_OUT") {
+              live.actualMoveOutDate = getTodayIsoDate();
+            }
+          } else if (input.targetStatus === "ACTIVE" && currentStatus === "RESERVED") {
+            if (live.origin === "MANUAL" && live.assignedRoomId) {
+              applyBedStateForManualResident(live, "OCCUPIED");
+              persistRuntimeRooms();
+            }
+          }
+
+          live.residentStatus = input.targetStatus;
+          live.updatedAtIso = nowIso;
+          live.activityLog.push({
+            id: `res_act_${Date.now().toString(36)}_${live.activityLog.length + 1}`,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            action: actionLabels[input.targetStatus],
+            fromStatus: currentStatus,
+            toStatus: input.targetStatus,
+            note: input.note?.trim() || undefined,
+          });
+
+          persistRuntimeResidents();
+          transitioned = live;
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to transition resident status due to a persistence failure. Room and resident state were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
-    persistRuntimeResidents();
 
-    return buildSuccess(resident, { propertyId: resident.propertyId });
+    if (input.idempotencyKey && transitioned) {
+      residentMutationIdempotency.set(
+        caller,
+        "transitionResidentStatus",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(transitioned),
+      );
+    }
+
+    return buildSuccess(transitioned!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async listOwnerMoveOutRequests(
@@ -1828,28 +2225,32 @@ export class MockResidentRepository implements IResidentRepository {
     },
   ): Promise<ApiResponse<OwnerMoveOutRequestListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to access this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
+    const { caller, property } = access.data;
 
     const toViewDto = (
       req: ResidentMoveOutRequestDto,
     ): OwnerResidentMoveOutRequestViewDto => {
-      const resident = runtimeResidents.find((r) => r.id === req.residentId);
+      const resident = runtimeResidents.find(
+        (r) =>
+          r.orgId === caller.orgId &&
+          r.id === req.residentId &&
+          r.propertyId === property.id,
+      );
       return {
         id: req.id,
         requestReference: req.requestReference,
@@ -1874,7 +2275,7 @@ export class MockResidentRepository implements IResidentRepository {
     };
 
     const scopedAll = runtimeResidentMoveOutRequests
-      .filter((r) => r.propertyId === propertyId)
+      .filter((r) => r.orgId === caller.orgId && r.propertyId === property.id)
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
       .map(toViewDto);
 
@@ -1915,7 +2316,7 @@ export class MockResidentRepository implements IResidentRepository {
         rejectedCount,
         withdrawnCount,
       },
-      { propertyId },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -1924,14 +2325,38 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerResidentMoveOutRequestViewDto>> {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedMoveOutReviewMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedMoveOutReviewMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:mor_rev:${input.requestId}`;
+    if (input.idempotencyKey) {
+      const cached = moveOutReviewIdempotency.get(
+        caller,
+        "reviewMoveOutRequest",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -1945,27 +2370,8 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to review requests for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
     const req = runtimeResidentMoveOutRequests.find(
-      (r) => r.id === input.requestId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === input.requestId.trim(),
     );
     if (!req) {
       return {
@@ -1977,7 +2383,7 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    if (req.propertyId !== input.propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2009,7 +2415,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.id === req.residentId &&
+        r.propertyId === property.id,
     );
     if (!resident) {
       return {
@@ -2021,93 +2430,142 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const nowIso = new Date().toISOString();
-    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
-    const cleanNote = input.decisionNote?.trim() || undefined;
-
-    if (input.decision === "APPROVED") {
-      // Transition ACTIVE -> NOTICE_PERIOD (NEVER MOVED_OUT and NEVER release occupied bed here)
-      if (resident.residentStatus === "ACTIVE") {
-        const noticeRes = await this.recordMoveOutNotice({
-          propertyId: input.propertyId,
-          residentId: resident.id,
-          expectedMoveOutDate: req.expectedMoveOutDate,
-          noticeDate: req.createdAtIso.slice(0, 10),
-          noticeReason: req.reason,
-        });
-        if (!noticeRes.success) {
-          return {
-            success: false,
-            error: noticeRes.error,
-            requestId: generateRequestId("RES"),
-          };
-        }
-      } else {
-        resident.activityLog.push({
-          id: `res_act_rev_${Date.now().toString(36)}`,
-          timestampIso: nowIso,
-          actorLabel: reviewerLabel,
-          action: `Approved move-out notice request ${req.requestReference}`,
-          note: cleanNote,
-        });
-        resident.updatedAtIso = nowIso;
+    if (input.decision === "APPROVED" && resident.residentStatus === "ACTIVE") {
+      const plannedOut = req.expectedMoveOutDate.trim();
+      if (!isValidCalendarIsoDate(plannedOut) || plannedOut <= resident.moveInDate) {
+        return {
+          success: false,
+          error: createApiErrorDetail(400, {
+            message: "Planned move-out date must be a valid date after the resident's move-in date.",
+          }),
+          requestId: generateRequestId("RES"),
+        };
       }
-    } else {
-      resident.activityLog.push({
-        id: `res_act_rev_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: reviewerLabel,
-        action: `Rejected move-out notice request ${req.requestReference}`,
-        note: cleanNote,
-      });
-      resident.updatedAtIso = nowIso;
     }
 
-    req.status = input.decision;
-    req.reviewedAtIso = nowIso;
-    req.reviewedBy = reviewerLabel;
-    req.ownerDecisionNote = cleanNote;
-    if (input.decision === "APPROVED") {
-      req.checkoutStatus = "AWAITING_CHECKOUT";
-      req.checkoutMetadata = {
-        checkoutStatus: "AWAITING_CHECKOUT",
-        checklist: createEmptyCheckoutChecklist(),
+    const nowIso = new Date().toISOString();
+    const reviewerLabel = caller.actorLabel;
+    const cleanNote = input.decisionNote?.trim() || undefined;
+    let viewDto: OwnerResidentMoveOutRequestViewDto | undefined;
+
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeResidentMoveOutRequests),
+        ],
+        () => {
+          const liveReq = runtimeResidentMoveOutRequests.find(
+            (r) => r.orgId === caller.orgId && r.id === req.id,
+          )!;
+          const liveRes = runtimeResidents.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === resident.id &&
+              r.propertyId === property.id,
+          )!;
+
+          if (input.decision === "APPROVED") {
+            if (liveRes.residentStatus === "ACTIVE") {
+              const prevStatus = liveRes.residentStatus;
+              liveRes.residentStatus = "NOTICE_PERIOD";
+              liveRes.expectedMoveOutDate = liveReq.expectedMoveOutDate.trim();
+              liveRes.noticeDate = liveReq.createdAtIso.slice(0, 10);
+              liveRes.noticeReason = liveReq.reason.trim() || undefined;
+              liveRes.updatedAtIso = nowIso;
+              liveRes.activityLog.push({
+                id: `res_act_${Date.now().toString(36)}_${liveRes.activityLog.length + 1}`,
+                timestampIso: nowIso,
+                actorLabel: reviewerLabel,
+                action: "Move-out notice recorded",
+                fromStatus: prevStatus,
+                toStatus: "NOTICE_PERIOD",
+                note: `Planned move-out: ${liveReq.expectedMoveOutDate.trim()}. Assigned bed stays Occupied until check-out completion.`,
+              });
+            } else {
+              liveRes.activityLog.push({
+                id: `res_act_rev_${Date.now().toString(36)}`,
+                timestampIso: nowIso,
+                actorLabel: reviewerLabel,
+                action: `Approved move-out notice request ${liveReq.requestReference}`,
+                note: cleanNote,
+              });
+              liveRes.updatedAtIso = nowIso;
+            }
+          } else {
+            liveRes.activityLog.push({
+              id: `res_act_rev_${Date.now().toString(36)}`,
+              timestampIso: nowIso,
+              actorLabel: reviewerLabel,
+              action: `Rejected move-out notice request ${liveReq.requestReference}`,
+              note: cleanNote,
+            });
+            liveRes.updatedAtIso = nowIso;
+          }
+
+          liveReq.status = input.decision;
+          liveReq.reviewedAtIso = nowIso;
+          liveReq.reviewedBy = reviewerLabel;
+          liveReq.ownerDecisionNote = cleanNote;
+          if (input.decision === "APPROVED") {
+            liveReq.checkoutStatus = "AWAITING_CHECKOUT";
+            liveReq.checkoutMetadata = {
+              checkoutStatus: "AWAITING_CHECKOUT",
+              checklist: createEmptyCheckoutChecklist(),
+            };
+          }
+
+          persistRuntimeResidentRequests();
+          persistRuntimeResidents();
+
+          viewDto = {
+            id: liveReq.id,
+            requestReference: liveReq.requestReference,
+            orgId: liveReq.orgId,
+            residentId: liveReq.residentId,
+            residentReference: liveReq.residentReference,
+            residentName: liveRes.fullName,
+            propertyId: liveReq.propertyId,
+            propertyName: property.name,
+            assignedRoomNo: liveRes.assignedRoomNo,
+            assignedBedLabel: liveRes.assignedBedLabel,
+            currentResidentStatus: liveRes.residentStatus,
+            expectedMoveOutDate: liveReq.expectedMoveOutDate,
+            reason: liveReq.reason,
+            status: liveReq.status,
+            createdAtIso: liveReq.createdAtIso,
+            reviewedAtIso: liveReq.reviewedAtIso,
+            reviewedBy: liveReq.reviewedBy,
+            ownerDecisionNote: liveReq.ownerDecisionNote,
+            isDemoMock: true,
+          };
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save move-out review decision due to a persistence failure. Resident and request states were rolled back.",
+        }),
+        requestId: generateRequestId("RES"),
       };
     }
 
-    persistRuntimeResidentRequests();
-    persistRuntimeResidents();
-
-    const viewDto: OwnerResidentMoveOutRequestViewDto = {
-      id: req.id,
-      requestReference: req.requestReference,
-      orgId: req.orgId,
-      residentId: req.residentId,
-      residentReference: req.residentReference,
-      residentName: resident.fullName,
-      propertyId: req.propertyId,
-      propertyName: property.name,
-      assignedRoomNo: resident.assignedRoomNo,
-      assignedBedLabel: resident.assignedBedLabel,
-      currentResidentStatus: resident.residentStatus,
-      expectedMoveOutDate: req.expectedMoveOutDate,
-      reason: req.reason,
-      status: req.status,
-      createdAtIso: req.createdAtIso,
-      reviewedAtIso: req.reviewedAtIso,
-      reviewedBy: req.reviewedBy,
-      ownerDecisionNote: req.ownerDecisionNote,
-      isDemoMock: true,
-    };
-
-    if (input.idempotencyKey) {
-      processedMoveOutReviewMutations.set(
+    if (input.idempotencyKey && viewDto) {
+      moveOutReviewIdempotency.set(
+        caller,
+        "reviewMoveOutRequest",
+        scopeKey,
         input.idempotencyKey,
         cloneData(viewDto),
       );
     }
 
-    return buildSuccess(viewDto, { propertyId: input.propertyId });
+    return buildSuccess(viewDto!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async listOwnerCheckouts(
@@ -2118,34 +2576,34 @@ export class MockResidentRepository implements IResidentRepository {
     },
   ): Promise<ApiResponse<OwnerCheckoutListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to access checkouts for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
+    const { caller, property } = access.data;
 
     const checkoutRequests = runtimeResidentMoveOutRequests
       .filter(
         (r) =>
-          r.propertyId === propertyId &&
+          r.orgId === caller.orgId &&
+          r.propertyId === property.id &&
           (r.status === "APPROVED" ||
             r.status === "PROCESSED" ||
             Boolean(r.checkoutMetadata)),
       )
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-      .map((req) => buildCheckoutSummaryItem(req, property.name));
+      .map((req) => buildCheckoutSummaryItem(req, property.name, caller));
 
     const awaitingCount = checkoutRequests.filter(
       (c) => c.checkoutStatus === "AWAITING_CHECKOUT",
@@ -2192,26 +2650,25 @@ export class MockResidentRepository implements IResidentRepository {
     requestId: string,
   ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
+    const { caller, property } = access.data;
 
     const req = runtimeResidentMoveOutRequests.find(
-      (r) => r.id === requestId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === requestId.trim(),
     );
     if (!req) {
       return {
@@ -2222,7 +2679,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2233,8 +2690,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
-      propertyId,
+    return buildSuccess(buildCheckoutSummaryItem(req, property.name, caller), {
+      propertyId: property.id,
+      orgId: caller.orgId,
     });
   }
 
@@ -2243,25 +2701,26 @@ export class MockResidentRepository implements IResidentRepository {
     residentId: string,
   ): Promise<ApiResponse<OwnerCheckoutEligibilityDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to access this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
+    const { caller, property } = access.data;
 
-    const resident = runtimeResidents.find((r) => r.id === residentId.trim());
+    const resident = runtimeResidents.find(
+      (r) => r.orgId === caller.orgId && r.id === residentId.trim(),
+    );
     if (!resident) {
       return {
         success: false,
@@ -2269,7 +2728,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (resident.propertyId !== propertyId) {
+    if (resident.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2280,7 +2739,12 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const matchingReqs = runtimeResidentMoveOutRequests
-      .filter((r) => r.residentId === resident.id && r.propertyId === propertyId)
+      .filter(
+        (r) =>
+          r.orgId === caller.orgId &&
+          r.residentId === resident.id &&
+          r.propertyId === property.id,
+      )
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
 
     const approvedReq = matchingReqs.find((r) => r.status === "APPROVED");
@@ -2298,11 +2762,11 @@ export class MockResidentRepository implements IResidentRepository {
             "No move-out notice request found for this resident. Resident must submit a notice request and receive Owner approval before checkout.",
           ],
         },
-        { propertyId },
+        { propertyId: property.id, orgId: caller.orgId },
       );
     }
 
-    const evaluation = evaluateMoveOutRequestCheckout(latestReq, resident);
+    const evaluation = evaluateMoveOutRequestCheckout(latestReq, resident, caller);
     return buildSuccess(
       {
         eligible: evaluation.isEligible,
@@ -2316,7 +2780,7 @@ export class MockResidentRepository implements IResidentRepository {
         roomAllocationValid: evaluation.bedCurrentState !== "MISSING",
         blockers: evaluation.blockers,
       },
-      { propertyId },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -2324,6 +2788,23 @@ export class MockResidentRepository implements IResidentRepository {
     input: SaveOwnerCheckoutProgressInput,
   ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
     hydrateRuntimeStore();
+
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    const { caller, property } = access.data;
 
     if (input.simulateFailure) {
       return {
@@ -2336,26 +2817,8 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to update checkouts for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
     const req = runtimeResidentMoveOutRequests.find(
-      (r) => r.id === input.requestId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === input.requestId.trim(),
     );
     if (!req) {
       return {
@@ -2366,7 +2829,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== input.propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2377,9 +2840,12 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.id === req.residentId &&
+        r.propertyId === property.id,
     );
-    const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+    const evaluation = evaluateMoveOutRequestCheckout(req, resident, caller);
     if (!evaluation.isEligible || !resident) {
       return {
         success: false,
@@ -2437,25 +2903,54 @@ export class MockResidentRepository implements IResidentRepository {
       initiatedAtIso: prevMeta?.initiatedAtIso ?? nowIso,
     };
 
-    req.checkoutStatus = "CHECKOUT_IN_PROGRESS";
-    req.checkoutMetadata = nextMeta;
+    let summaryDto: OwnerCheckoutSummaryItemDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeResidentMoveOutRequests),
+        ],
+        () => {
+          const liveReq = runtimeResidentMoveOutRequests.find(
+            (r) => r.orgId === caller.orgId && r.id === req.id,
+          )!;
+          const liveRes = runtimeResidents.find(
+            (r) => r.orgId === caller.orgId && r.id === resident.id,
+          )!;
 
-    if (wasAwaiting) {
-      resident.activityLog.push({
-        id: `res_act_co_init_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: `${MOCK_SESSIONS.owner.displayName} (Owner)`,
-        action: `Initiated checkout checklist for ${req.requestReference}`,
-        note: "Resident stays in NOTICE_PERIOD and bed remains Occupied until completion.",
-      });
-      resident.updatedAtIso = nowIso;
-      persistRuntimeResidents();
+          liveReq.checkoutStatus = "CHECKOUT_IN_PROGRESS";
+          liveReq.checkoutMetadata = nextMeta;
+
+          if (wasAwaiting) {
+            liveRes.activityLog.push({
+              id: `res_act_co_init_${Date.now().toString(36)}`,
+              timestampIso: nowIso,
+              actorLabel: caller.actorLabel,
+              action: `Initiated checkout checklist for ${liveReq.requestReference}`,
+              note: "Resident stays in NOTICE_PERIOD and bed remains Occupied until completion.",
+            });
+            liveRes.updatedAtIso = nowIso;
+            persistRuntimeResidents();
+          }
+
+          persistRuntimeResidentRequests();
+          summaryDto = buildCheckoutSummaryItem(liveReq, property.name, caller);
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save checkout checklist progress due to a persistence failure. Progress was rolled back.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
 
-    persistRuntimeResidentRequests();
-
-    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
-      propertyId: input.propertyId,
+    return buildSuccess(summaryDto!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
     });
   }
 
@@ -2464,37 +2959,42 @@ export class MockResidentRepository implements IResidentRepository {
   ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedCheckoutMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedCheckoutMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
-      );
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to complete checkouts for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:checkout:${input.requestId}`;
+
+    if (input.idempotencyKey) {
+      const cached = checkoutMutationIdempotency.get(
+        caller,
+        "completeResidentCheckout",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
+    }
 
     const req = runtimeResidentMoveOutRequests.find(
-      (r) => r.id === input.requestId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === input.requestId.trim(),
     );
     if (!req) {
       return {
@@ -2505,7 +3005,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== input.propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2517,9 +3017,12 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.id === req.residentId &&
+        r.propertyId === property.id,
     );
-    const evaluation = evaluateMoveOutRequestCheckout(req, resident);
+    const evaluation = evaluateMoveOutRequestCheckout(req, resident, caller);
     if (!evaluation.isEligible || !resident || !evaluation.room) {
       return {
         success: false,
@@ -2582,131 +3085,131 @@ export class MockResidentRepository implements IResidentRepository {
     const linkedBooking = resident.sourceBookingId
       ? runtimeBookings.find(
           (b) =>
+            b.orgId === caller.orgId &&
             b.id === resident.sourceBookingId &&
             b.propertyId === resident.propertyId,
         )
       : undefined;
 
-    // Pre-transaction deep snapshots for true atomic rollback within mock runtime
-    const residentSnapshot = cloneData(resident);
-    const roomSnapshot = cloneData(room);
-    const reqSnapshot = cloneData(req);
-    const bookingSnapshot = linkedBooking ? cloneData(linkedBooking) : null;
-
     const nowIso = new Date().toISOString();
-    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const reviewerLabel = caller.actorLabel;
     const cleanNote = input.inspectionNote?.trim() || undefined;
+    let resultDto: OwnerCheckoutSummaryItemDto | undefined;
 
     try {
-      // Step 1: Transition resident to MOVED_OUT with audit log
-      const prevResidentStatus = resident.residentStatus;
-      resident.residentStatus = "MOVED_OUT";
-      resident.actualMoveOutDate = cleanActualDate;
-      resident.updatedAtIso = nowIso;
-      resident.activityLog.push({
-        id: `res_act_co_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: reviewerLabel,
-        action: `Checkout completed (${req.requestReference})`,
-        fromStatus: prevResidentStatus,
-        toStatus: "MOVED_OUT",
-        note: [
-          `Actual checkout: ${cleanActualDate}`,
-          `Room condition: ${normalizedChecklist.roomConditionGrade}`,
-          cleanNote,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      });
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeBookings),
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeResidentMoveOutRequests),
+        ],
+        () => {
+          const liveRes = runtimeResidents.find(
+            (r) => r.orgId === caller.orgId && r.id === resident.id,
+          )!;
+          const liveRoom = runtimeRooms.find(
+            (rm) => rm.orgId === caller.orgId && rm.id === room.id,
+          )!;
+          const liveReq = runtimeResidentMoveOutRequests.find(
+            (r) => r.orgId === caller.orgId && r.id === req.id,
+          )!;
+          const liveBooking = linkedBooking
+            ? runtimeBookings.find(
+                (b) => b.orgId === caller.orgId && b.id === linkedBooking.id,
+              )
+            : undefined;
 
-      // Simulated persistence failure mid-transaction tests atomicity & full rollback
-      if (input.simulateFailure) {
-        throw new Error(
-          "Simulated atomic checkout failure mid-transaction.",
-        );
-      }
+          // Step 1: Transition resident to MOVED_OUT with audit log
+          const prevResidentStatus = liveRes.residentStatus;
+          liveRes.residentStatus = "MOVED_OUT";
+          liveRes.actualMoveOutDate = cleanActualDate;
+          liveRes.updatedAtIso = nowIso;
+          liveRes.activityLog.push({
+            id: `res_act_co_${Date.now().toString(36)}`,
+            timestampIso: nowIso,
+            actorLabel: reviewerLabel,
+            action: `Checkout completed (${liveReq.requestReference})`,
+            fromStatus: prevResidentStatus,
+            toStatus: "MOVED_OUT",
+            note: [
+              `Actual checkout: ${cleanActualDate}`,
+              `Room condition: ${normalizedChecklist.roomConditionGrade}`,
+              cleanNote,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          });
 
-      // Step 2: Release assigned bed(s) in Room Inventory atomically
-      if (resident.occupancyMode === "EXCLUSIVE_ROOM") {
-        let releasedAny = false;
-        for (const bed of room.beds) {
-          if (bed.state === "OCCUPIED" || bed.state === "HELD") {
-            bed.state = "AVAILABLE";
-            releasedAny = true;
+          // Simulated persistence failure mid-transaction tests atomicity & full rollback
+          if (input.simulateFailure) {
+            throw new Error(
+              "Simulated atomic checkout failure mid-transaction.",
+            );
           }
-        }
-        if (!releasedAny) {
-          throw new Error("Exclusive room bed release conflict detected.");
-        }
-      } else {
-        const bed = room.beds.find((b) => b.id === resident.assignedBedId);
-        if (!bed || (bed.state !== "OCCUPIED" && bed.state !== "HELD")) {
-          throw new Error("Target bed is unavailable for release.");
-        }
-        bed.state = "AVAILABLE";
-      }
-      recalculateRoomAvailableCount(room);
 
-      // Step 3: Sync linked booking to CHECKED_OUT if still CHECKED_IN (preserving history)
-      if (linkedBooking && linkedBooking.bookingStatus === "CHECKED_IN") {
-        const prevBookingStatus = linkedBooking.bookingStatus;
-        linkedBooking.bookingStatus = "CHECKED_OUT";
-        linkedBooking.updatedAtIso = nowIso;
-        linkedBooking.activityLog.push({
-          id: `act_co_${Date.now().toString(36)}`,
-          timestampIso: nowIso,
-          actorLabel: reviewerLabel,
-          action: "Guest checked out",
-          fromStatus: prevBookingStatus,
-          toStatus: "CHECKED_OUT",
-          note: `Synchronized from resident checkout ${req.requestReference} (${cleanActualDate}).`,
-        });
-      }
+          // Step 2: Release assigned bed(s) in Room Inventory atomically
+          if (liveRes.occupancyMode === "EXCLUSIVE_ROOM") {
+            let releasedAny = false;
+            for (const bed of liveRoom.beds) {
+              if (bed.state === "OCCUPIED" || bed.state === "HELD") {
+                bed.state = "AVAILABLE";
+                releasedAny = true;
+              }
+            }
+            if (!releasedAny) {
+              throw new Error("Exclusive room bed release conflict detected.");
+            }
+          } else {
+            const bed = liveRoom.beds.find((b) => b.id === liveRes.assignedBedId);
+            if (!bed || (bed.state !== "OCCUPIED" && bed.state !== "HELD")) {
+              throw new Error("Target bed is unavailable for release.");
+            }
+            bed.state = "AVAILABLE";
+          }
+          recalculateRoomAvailableCount(liveRoom);
 
-      // Step 4: Mark move-out request PROCESSED with full audit metadata
-      req.status = "PROCESSED";
-      req.checkoutStatus = "COMPLETED";
-      req.actualCheckoutDate = cleanActualDate;
-      req.checkoutCompletedAtIso = nowIso;
-      req.checkoutMetadata = {
-        checkoutStatus: "COMPLETED",
-        checklist: normalizedChecklist,
-        inspectionNote: cleanNote,
-        actualCheckoutDate: cleanActualDate,
-        initiatedAtIso: req.checkoutMetadata?.initiatedAtIso ?? nowIso,
-        completedAtIso: nowIso,
-        completedBy: reviewerLabel,
-      };
+          // Step 3: Sync linked booking to CHECKED_OUT if still CHECKED_IN (preserving history)
+          if (liveBooking && liveBooking.bookingStatus === "CHECKED_IN") {
+            const prevBookingStatus = liveBooking.bookingStatus;
+            liveBooking.bookingStatus = "CHECKED_OUT";
+            liveBooking.updatedAtIso = nowIso;
+            liveBooking.activityLog.push({
+              id: `act_co_${Date.now().toString(36)}`,
+              timestampIso: nowIso,
+              actorLabel: reviewerLabel,
+              action: "Guest checked out",
+              fromStatus: prevBookingStatus,
+              toStatus: "CHECKED_OUT",
+              note: `Synchronized from resident checkout ${liveReq.requestReference} (${cleanActualDate}).`,
+            });
+          }
 
-      // Commit all runtime stores together (zero finance/payment creation!)
-      persistRuntimeRooms();
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeResidentRequests();
+          // Step 4: Mark move-out request PROCESSED with full audit metadata
+          liveReq.status = "PROCESSED";
+          liveReq.checkoutStatus = "COMPLETED";
+          liveReq.actualCheckoutDate = cleanActualDate;
+          liveReq.checkoutCompletedAtIso = nowIso;
+          liveReq.checkoutMetadata = {
+            checkoutStatus: "COMPLETED",
+            checklist: normalizedChecklist,
+            inspectionNote: cleanNote,
+            actualCheckoutDate: cleanActualDate,
+            initiatedAtIso: liveReq.checkoutMetadata?.initiatedAtIso ?? nowIso,
+            completedAtIso: nowIso,
+            completedBy: reviewerLabel,
+          };
 
-      const resultDto = buildCheckoutSummaryItem(req, property.name);
-      if (input.idempotencyKey) {
-        processedCheckoutMutations.set(
-          input.idempotencyKey,
-          cloneData(resultDto),
-        );
-      }
+          // Commit all runtime stores together (zero finance/payment creation!)
+          persistRuntimeRooms();
+          persistRuntimeBookings();
+          persistRuntimeResidents();
+          persistRuntimeResidentRequests();
 
-      return buildSuccess(resultDto, { propertyId: input.propertyId });
+          resultDto = buildCheckoutSummaryItem(liveReq, property.name, caller);
+        },
+      );
     } catch {
-      // Atomic rollback of EVERY mutated entity & store
-      Object.assign(resident, residentSnapshot);
-      Object.assign(room, roomSnapshot);
-      Object.assign(req, reqSnapshot);
-      if (linkedBooking && bookingSnapshot) {
-        Object.assign(linkedBooking, bookingSnapshot);
-      }
-
-      persistRuntimeRooms();
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeResidentRequests();
-
       return {
         success: false,
         error: createApiErrorDetail(500, {
@@ -2716,12 +3219,44 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
+
+    if (input.idempotencyKey && resultDto) {
+      checkoutMutationIdempotency.set(
+        caller,
+        "completeResidentCheckout",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(resultDto),
+      );
+    }
+
+    return buildSuccess(resultDto!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async cancelResidentCheckout(
     input: CancelOwnerCheckoutInput,
   ): Promise<ApiResponse<OwnerCheckoutSummaryItemDto>> {
     hydrateRuntimeStore();
+
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+    const { caller, property } = access.data;
 
     if (input.simulateFailure) {
       return {
@@ -2734,27 +3269,8 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to cancel checkouts for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
     const req = runtimeResidentMoveOutRequests.find(
-      (r) => r.id === input.requestId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === input.requestId.trim(),
     );
     if (!req) {
       return {
@@ -2765,7 +3281,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== input.propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2776,7 +3292,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.id === req.residentId &&
+        r.propertyId === property.id,
     );
     if (
       req.status === "PROCESSED" ||
@@ -2818,40 +3337,71 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const nowIso = new Date().toISOString();
-    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const reviewerLabel = caller.actorLabel;
     const reason = input.cancellationReason?.trim() || "Cancelled by Owner prior to completion.";
+    let cancelledDto: OwnerCheckoutSummaryItemDto | undefined;
 
-    const prevMeta = req.checkoutMetadata;
-    req.checkoutStatus = "CANCELLED";
-    req.checkoutMetadata = {
-      checkoutStatus: "CANCELLED",
-      checklist: normalizeCheckoutChecklist(
-        prevMeta?.checklist ?? createEmptyCheckoutChecklist(),
-      ),
-      inspectionNote: prevMeta?.inspectionNote,
-      actualCheckoutDate: prevMeta?.actualCheckoutDate,
-      initiatedAtIso: prevMeta?.initiatedAtIso,
-      cancelledAtIso: nowIso,
-      cancelledBy: reviewerLabel,
-      cancellationReason: reason,
-    };
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeResidentMoveOutRequests),
+        ],
+        () => {
+          const liveReq = runtimeResidentMoveOutRequests.find(
+            (r) => r.orgId === caller.orgId && r.id === req.id,
+          )!;
+          const liveRes = resident
+            ? runtimeResidents.find(
+                (r) => r.orgId === caller.orgId && r.id === resident.id,
+              )
+            : undefined;
 
-    if (resident) {
-      resident.activityLog.push({
-        id: `res_act_co_can_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: reviewerLabel,
-        action: `Cancelled move-out checkout workflow (${req.requestReference})`,
-        note: `${reason} Resident status (${resident.residentStatus}) and occupied bed remain unchanged.`,
-      });
-      resident.updatedAtIso = nowIso;
-      persistRuntimeResidents();
+          const prevMeta = liveReq.checkoutMetadata;
+          liveReq.checkoutStatus = "CANCELLED";
+          liveReq.checkoutMetadata = {
+            checkoutStatus: "CANCELLED",
+            checklist: normalizeCheckoutChecklist(
+              prevMeta?.checklist ?? createEmptyCheckoutChecklist(),
+            ),
+            inspectionNote: prevMeta?.inspectionNote,
+            actualCheckoutDate: prevMeta?.actualCheckoutDate,
+            initiatedAtIso: prevMeta?.initiatedAtIso,
+            cancelledAtIso: nowIso,
+            cancelledBy: reviewerLabel,
+            cancellationReason: reason,
+          };
+
+          if (liveRes) {
+            liveRes.activityLog.push({
+              id: `res_act_co_can_${Date.now().toString(36)}`,
+              timestampIso: nowIso,
+              actorLabel: reviewerLabel,
+              action: `Cancelled move-out checkout workflow (${liveReq.requestReference})`,
+              note: `${reason} Resident status (${liveRes.residentStatus}) and occupied bed remain unchanged.`,
+            });
+            liveRes.updatedAtIso = nowIso;
+            persistRuntimeResidents();
+          }
+
+          persistRuntimeResidentRequests();
+          cancelledDto = buildCheckoutSummaryItem(liveReq, property.name, caller);
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to cancel checkout due to a persistence failure. Checkout state was rolled back.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
     }
 
-    persistRuntimeResidentRequests();
-
-    return buildSuccess(buildCheckoutSummaryItem(req, property.name), {
-      propertyId: input.propertyId,
+    return buildSuccess(cancelledDto!, {
+      propertyId: property.id,
+      orgId: caller.orgId,
     });
   }
 
@@ -2863,29 +3413,28 @@ export class MockResidentRepository implements IResidentRepository {
     },
   ): Promise<ApiResponse<OwnerOnboardingListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to view onboarding records for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
+    const { caller, property } = access.data;
     const scopedBookings = runtimeBookings
       .filter(
         (b) =>
-          b.propertyId === propertyId &&
+          b.orgId === caller.orgId &&
+          b.propertyId === property.id &&
           (b.bookingStatus === "CONFIRMED" ||
             b.bookingStatus === "CHECKED_IN" ||
             b.bookingStatus === "PENDING" ||
@@ -2895,7 +3444,7 @@ export class MockResidentRepository implements IResidentRepository {
       .sort((a, b) => a.moveInDate.localeCompare(b.moveInDate));
 
     const allItems = scopedBookings.map((b) =>
-      buildOnboardingSummaryItem(b, property.name),
+      buildOnboardingSummaryItem(b, property.name, caller),
     );
 
     const awaitingCount = allItems.filter(
@@ -2944,7 +3493,7 @@ export class MockResidentRepository implements IResidentRepository {
         checkedInCount,
         blockedCount,
       },
-      { propertyId },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -2953,25 +3502,26 @@ export class MockResidentRepository implements IResidentRepository {
     bookingId: string,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized to access this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
-    const booking = runtimeBookings.find((b) => b.id === bookingId.trim());
+    const { caller, property } = access.data;
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -2981,7 +3531,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -2992,15 +3542,36 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId,
-    });
+    return buildSuccess(
+      buildOnboardingSummaryItem(booking, property.name, caller),
+      {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      },
+    );
   }
 
   async verifyOrLinkOnboardingResident(
     input: VerifyOnboardingResidentInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     if (input.simulateFailure) {
       return {
         success: false,
@@ -3011,25 +3582,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3037,7 +3592,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3056,18 +3611,23 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    let resident = runtimeResidents.find(
-      (r) => r.sourceBookingId === booking.id && r.propertyId === input.propertyId,
+    const existingResident = runtimeResidents.find(
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.sourceBookingId === booking.id &&
+        r.propertyId === property.id,
     );
 
-    if (resident) {
-      const nextPhone = input.phone?.trim() || resident.phone;
-      const nextName = input.fullName?.trim() || resident.fullName;
-      const nextEmail = input.email?.trim() ?? resident.email;
+    if (existingResident) {
+      const nextPhone = input.phone?.trim() || existingResident.phone;
+      const nextName = input.fullName?.trim() || existingResident.fullName;
+      const nextEmail = input.email?.trim() ?? existingResident.email;
       const nextEmName =
-        input.emergencyContactName?.trim() || resident.emergencyContact.name;
+        input.emergencyContactName?.trim() ||
+        existingResident.emergencyContact.name;
       const nextEmPhone =
-        input.emergencyContactPhone?.trim() || resident.emergencyContact.phone;
+        input.emergencyContactPhone?.trim() ||
+        existingResident.emergencyContact.phone;
       const fieldErrors: Record<string, string[]> = {};
       if (nextName.length < 2) {
         fieldErrors.fullName = ["Resident name must be at least 2 characters."];
@@ -3103,138 +3663,226 @@ export class MockResidentRepository implements IResidentRepository {
         };
       }
 
-      resident.fullName = nextName;
-      resident.phone = nextPhone;
-      resident.email = nextEmail || undefined;
-      resident.emergencyContact = {
-        name: nextEmName,
-        phone: nextEmPhone,
-        relation:
-          input.emergencyContactRelation?.trim() ||
-          resident.emergencyContact.relation,
-      };
-      if (input.permanentAddress !== undefined) {
-        resident.permanentAddress = input.permanentAddress.trim() || undefined;
-      }
-      resident.updatedAtIso = new Date().toISOString();
-      persistRuntimeResidents();
-    } else {
-      const fullName = (input.fullName ?? booking.guestName).trim();
-      const phone = (input.phone ?? booking.guestPhone).trim();
-      const email = (input.email ?? booking.guestEmail)?.trim() || undefined;
-      const emergencyName = input.emergencyContactName?.trim() ?? "";
-      const emergencyPhone = input.emergencyContactPhone?.trim() ?? "";
-      const fieldErrors: Record<string, string[]> = {};
+      try {
+        let dto: OwnerOnboardingSummaryItemDto | undefined;
+        executeWithStoreRollback(
+          [
+            snapshotArrayStore(runtimeResidents),
+            snapshotArrayStore(runtimeOnboardingRecords),
+          ],
+          () => {
+            const liveResident = runtimeResidents.find(
+              (r) =>
+                r.orgId === caller.orgId &&
+                r.id === existingResident.id &&
+                r.propertyId === property.id,
+            )!;
+            liveResident.fullName = nextName;
+            liveResident.phone = nextPhone;
+            liveResident.email = nextEmail || undefined;
+            liveResident.emergencyContact = {
+              name: nextEmName,
+              phone: nextEmPhone,
+              relation:
+                input.emergencyContactRelation?.trim() ||
+                liveResident.emergencyContact.relation,
+            };
+            if (input.permanentAddress !== undefined) {
+              liveResident.permanentAddress =
+                input.permanentAddress.trim() || undefined;
+            }
+            liveResident.updatedAtIso = new Date().toISOString();
 
-      if (fullName.length < 2) {
-        fieldErrors.fullName = ["Resident full name is required."];
-      }
-      if (!indianPhoneSchema.safeParse(phone).success) {
-        fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number."];
-      }
-      if (email && !emailSchema.safeParse(email).success) {
-        fieldErrors.email = ["Enter a valid email address."];
-      }
-      if (emergencyName.length < 2) {
-        fieldErrors.emergencyContactName = [
-          "Emergency contact name is required (at least 2 characters).",
-        ];
-      }
-      if (!indianPhoneSchema.safeParse(emergencyPhone).success) {
-        fieldErrors.emergencyContactPhone = [
-          "Enter a valid 10-digit Indian emergency mobile number.",
-        ];
-      } else if (emergencyPhone === phone) {
-        fieldErrors.emergencyContactPhone = [
-          "Emergency contact mobile must differ from resident phone.",
-        ];
-      }
+            const rec = upsertOnboardingRecord(
+              caller.orgId,
+              booking.id,
+              property.id,
+              caller.actorLabel,
+            );
+            rec.residentId = liveResident.id;
+            rec.residentInfoVerified = true;
+            rec.residentInfoVerifiedAtIso = new Date().toISOString();
+            rec.bookingVerified = true;
 
-      if (Object.keys(fieldErrors).length > 0) {
+            persistRuntimeResidents();
+            persistRuntimeOnboardingRecords();
+            dto = buildOnboardingSummaryItem(booking, property.name, caller);
+          },
+        );
+        return buildSuccess(dto!, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+        });
+      } catch {
         return {
           success: false,
-          error: createApiErrorDetail(422, {
+          error: createApiErrorDetail(500, {
             message:
-              "Enter and verify resident & emergency contact details before linking the RESERVED stay.",
-            fieldErrors,
+              "Resident verification could not be persisted and was rolled back atomically.",
           }),
           requestId: generateRequestId("RES"),
         };
       }
-
-      const nowIso = new Date().toISOString();
-      resident = {
-        id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
-        residentReference: generateResidentRef(),
-        orgId: property.orgId,
-        origin: "BOOKING",
-        propertyId: property.id,
-        propertyName: property.name,
-        propertyCode: property.code,
-        sourceBookingId: booking.id,
-        sourceBookingReference: booking.bookingReference,
-        sourceInquiryReference: booking.sourceInquiryReference,
-        fullName,
-        phone,
-        email,
-        permanentAddress: input.permanentAddress?.trim() || undefined,
-        emergencyContact: {
-          name: emergencyName,
-          phone: emergencyPhone,
-          relation: input.emergencyContactRelation?.trim() || undefined,
-        },
-        roomCategoryId: booking.roomCategoryId,
-        roomCategoryName: booking.roomCategoryName,
-        occupancyMode: booking.occupancyMode,
-        sharingLabel: booking.sharingLabel,
-        assignedRoomId: booking.assignedRoomId,
-        assignedRoomNo: booking.assignedRoomNo,
-        assignedBedId: booking.assignedBedId,
-        assignedBedLabel: booking.assignedBedLabel,
-        assignedBedCode: booking.assignedBedCode,
-        moveInDate: booking.moveInDate,
-        expectedMoveOutDate: booking.expectedMoveOutDate,
-        monthlyRent: booking.pricing.monthlyRent,
-        securityDeposit: booking.pricing.securityDeposit,
-        residentStatus: "RESERVED",
-        notes: booking.notes,
-        activityLog: [
-          {
-            id: `res_act_${Date.now().toString(36)}_1`,
-            timestampIso: nowIso,
-            actorLabel: `${MOCK_SESSIONS.owner.displayName} (Owner)`,
-            action: `Onboarded RESERVED resident via ${booking.bookingReference}`,
-            toStatus: "RESERVED",
-            note: booking.assignedRoomNo
-              ? `Reserved ${booking.assignedRoomNo}${booking.assignedBedLabel ? ` · ${booking.assignedBedLabel}` : ""}.`
-              : "Awaiting room/bed assignment before check-in.",
-          },
-        ],
-        createdAtIso: nowIso,
-        updatedAtIso: nowIso,
-        isDemoMock: true,
-      };
-
-      runtimeResidents.unshift(resident);
-      persistRuntimeResidents();
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
-    rec.residentId = resident.id;
-    rec.residentInfoVerified = true;
-    rec.residentInfoVerifiedAtIso = new Date().toISOString();
-    rec.bookingVerified = true;
-    persistRuntimeOnboardingRecords();
+    const fullName = (input.fullName ?? booking.guestName).trim();
+    const phone = (input.phone ?? booking.guestPhone).trim();
+    const email = (input.email ?? booking.guestEmail)?.trim() || undefined;
+    const emergencyName = input.emergencyContactName?.trim() ?? "";
+    const emergencyPhone = input.emergencyContactPhone?.trim() ?? "";
+    const fieldErrors: Record<string, string[]> = {};
 
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId: property.id,
-    });
+    if (fullName.length < 2) {
+      fieldErrors.fullName = ["Resident full name is required."];
+    }
+    if (!indianPhoneSchema.safeParse(phone).success) {
+      fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number."];
+    }
+    if (email && !emailSchema.safeParse(email).success) {
+      fieldErrors.email = ["Enter a valid email address."];
+    }
+    if (emergencyName.length < 2) {
+      fieldErrors.emergencyContactName = [
+        "Emergency contact name is required (at least 2 characters).",
+      ];
+    }
+    if (!indianPhoneSchema.safeParse(emergencyPhone).success) {
+      fieldErrors.emergencyContactPhone = [
+        "Enter a valid 10-digit Indian emergency mobile number.",
+      ];
+    } else if (emergencyPhone === phone) {
+      fieldErrors.emergencyContactPhone = [
+        "Emergency contact mobile must differ from resident phone.",
+      ];
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message:
+            "Enter and verify resident & emergency contact details before linking the RESERVED stay.",
+          fieldErrors,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    try {
+      let dto: OwnerOnboardingSummaryItemDto | undefined;
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeOnboardingRecords),
+        ],
+        () => {
+          const newResident: OwnerResidentDto = {
+            id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
+            residentReference: generateResidentRef(),
+            orgId: caller.orgId,
+            origin: "BOOKING",
+            propertyId: property.id,
+            propertyName: property.name,
+            propertyCode: property.code,
+            sourceBookingId: booking.id,
+            sourceBookingReference: booking.bookingReference,
+            sourceInquiryReference: booking.sourceInquiryReference,
+            fullName,
+            phone,
+            email,
+            permanentAddress: input.permanentAddress?.trim() || undefined,
+            emergencyContact: {
+              name: emergencyName,
+              phone: emergencyPhone,
+              relation: input.emergencyContactRelation?.trim() || undefined,
+            },
+            roomCategoryId: booking.roomCategoryId,
+            roomCategoryName: booking.roomCategoryName,
+            occupancyMode: booking.occupancyMode,
+            sharingLabel: booking.sharingLabel,
+            assignedRoomId: booking.assignedRoomId,
+            assignedRoomNo: booking.assignedRoomNo,
+            assignedBedId: booking.assignedBedId,
+            assignedBedLabel: booking.assignedBedLabel,
+            assignedBedCode: booking.assignedBedCode,
+            moveInDate: booking.moveInDate,
+            expectedMoveOutDate: booking.expectedMoveOutDate,
+            monthlyRent: booking.pricing.monthlyRent,
+            securityDeposit: booking.pricing.securityDeposit,
+            residentStatus: "RESERVED",
+            notes: booking.notes,
+            activityLog: [
+              {
+                id: `res_act_${Date.now().toString(36)}_1`,
+                timestampIso: nowIso,
+                actorLabel: caller.actorLabel,
+                action: `Onboarded RESERVED resident via ${booking.bookingReference}`,
+                toStatus: "RESERVED",
+                note: booking.assignedRoomNo
+                  ? `Reserved ${booking.assignedRoomNo}${booking.assignedBedLabel ? ` · ${booking.assignedBedLabel}` : ""}.`
+                  : "Awaiting room/bed assignment before check-in.",
+              },
+            ],
+            createdAtIso: nowIso,
+            updatedAtIso: nowIso,
+            isDemoMock: true,
+          };
+
+          runtimeResidents.unshift(newResident);
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            booking.id,
+            property.id,
+            caller.actorLabel,
+          );
+          rec.residentId = newResident.id;
+          rec.residentInfoVerified = true;
+          rec.residentInfoVerifiedAtIso = nowIso;
+          rec.bookingVerified = true;
+
+          persistRuntimeResidents();
+          persistRuntimeOnboardingRecords();
+          dto = buildOnboardingSummaryItem(booking, property.name, caller);
+        },
+      );
+      return buildSuccess(dto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Resident onboarding verification failed and was rolled back atomically.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 
   async updateOnboardingDocument(
     input: UpdateOnboardingDocumentInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "kyc.verify",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     if (input.simulateFailure) {
       return {
         success: false,
@@ -3245,25 +3893,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3271,7 +3903,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3280,7 +3912,12 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.bookingStatus === "CHECKED_IN" || booking.bookingStatus === "CHECKED_OUT" || booking.bookingStatus === "CANCELLED" || booking.bookingStatus === "REJECTED") {
+    if (
+      booking.bookingStatus === "CHECKED_IN" ||
+      booking.bookingStatus === "CHECKED_OUT" ||
+      booking.bookingStatus === "CANCELLED" ||
+      booking.bookingStatus === "REJECTED"
+    ) {
       return {
         success: false,
         error: createApiErrorDetail(409, {
@@ -3290,9 +3927,20 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
-    const doc = rec.documents.find((d) => d.type === input.documentType);
-    if (!doc) {
+    const previewRec = getOrCreateOnboardingRecord(
+      booking,
+      runtimeResidents.find(
+        (r) =>
+          r.orgId === caller.orgId &&
+          r.sourceBookingId === booking.id &&
+          r.propertyId === property.id,
+      ),
+      caller.actorLabel,
+    );
+    const previewDoc = previewRec.documents.find(
+      (d) => d.type === input.documentType,
+    );
+    if (!previewDoc) {
       return {
         success: false,
         error: createApiErrorDetail(422, {
@@ -3307,7 +3955,7 @@ export class MockResidentRepository implements IResidentRepository {
       return {
         success: false,
         error: createApiErrorDetail(422, {
-          message: `Provide a short rejection reason when marking ${doc.label} as Rejected.`,
+          message: `Provide a short rejection reason when marking ${previewDoc.label} as Rejected.`,
           fieldErrors: {
             reviewNote: ["Rejection reason is required for rejected documents."],
           },
@@ -3316,22 +3964,63 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    doc.status = input.status;
-    doc.reviewNote = cleanNote;
-    doc.updatedAtIso = new Date().toISOString();
-    doc.updatedBy = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
-
-    persistRuntimeOnboardingRecords();
-
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId: property.id,
-    });
+    try {
+      let dto: OwnerOnboardingSummaryItemDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeOnboardingRecords)],
+        () => {
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            booking.id,
+            property.id,
+            caller.actorLabel,
+          );
+          const doc = rec.documents.find((d) => d.type === input.documentType)!;
+          doc.status = input.status;
+          doc.reviewNote = cleanNote;
+          doc.updatedAtIso = new Date().toISOString();
+          doc.updatedBy = caller.actorLabel;
+          persistRuntimeOnboardingRecords();
+          dto = buildOnboardingSummaryItem(booking, property.name, caller);
+        },
+      );
+      return buildSuccess(dto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Document verification could not be saved and was rolled back atomically.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 
   async verifyOnboardingRoomAllocation(
     input: VerifyOnboardingAllocationInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     if (input.simulateFailure) {
       return {
         success: false,
@@ -3342,25 +4031,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3368,7 +4041,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3379,7 +4052,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const linkedResident = runtimeResidents.find(
-      (r) => r.sourceBookingId === booking.id && r.propertyId === property.id,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.sourceBookingId === booking.id &&
+        r.propertyId === property.id,
     );
     const allocationCheck = evaluateOnboardingRoomAllocation(
       booking,
@@ -3397,20 +4073,60 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
-    rec.roomAllocationVerified = true;
-    rec.roomAllocationReviewedAtIso = new Date().toISOString();
-    persistRuntimeOnboardingRecords();
-
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId: property.id,
-    });
+    try {
+      let dto: OwnerOnboardingSummaryItemDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeOnboardingRecords)],
+        () => {
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            booking.id,
+            property.id,
+            caller.actorLabel,
+          );
+          rec.roomAllocationVerified = true;
+          rec.roomAllocationReviewedAtIso = new Date().toISOString();
+          persistRuntimeOnboardingRecords();
+          dto = buildOnboardingSummaryItem(booking, property.name, caller);
+        },
+      );
+      return buildSuccess(dto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Room allocation verification failed and was rolled back atomically.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 
   async verifyOnboardingPayment(
     input: VerifyOnboardingPaymentInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     if (input.simulateFailure) {
       return {
         success: false,
@@ -3421,25 +4137,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3447,7 +4147,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3458,7 +4158,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const linkedResident = runtimeResidents.find(
-      (r) => r.sourceBookingId === booking.id && r.propertyId === property.id,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.sourceBookingId === booking.id &&
+        r.propertyId === property.id,
     );
     const paymentSummary = buildOnboardingPaymentSummary(booking, linkedResident);
     if (input.reviewed && paymentSummary.requiresManualReview) {
@@ -3473,22 +4176,62 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
-    rec.paymentReviewed = Boolean(input.reviewed);
-    rec.paymentReviewedAtIso = input.reviewed
-      ? new Date().toISOString()
-      : undefined;
-    persistRuntimeOnboardingRecords();
-
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId: property.id,
-    });
+    try {
+      let dto: OwnerOnboardingSummaryItemDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeOnboardingRecords)],
+        () => {
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            booking.id,
+            property.id,
+            caller.actorLabel,
+          );
+          rec.paymentReviewed = Boolean(input.reviewed);
+          rec.paymentReviewedAtIso = input.reviewed
+            ? new Date().toISOString()
+            : undefined;
+          persistRuntimeOnboardingRecords();
+          dto = buildOnboardingSummaryItem(booking, property.name, caller);
+        },
+      );
+      return buildSuccess(dto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Payment verification update failed and was rolled back atomically.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 
   async saveOnboardingCheckInChecklist(
     input: SaveOnboardingChecklistInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
+
+    const { caller, property } = access.data;
     if (input.simulateFailure) {
       return {
         success: false,
@@ -3499,25 +4242,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
-        }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3525,7 +4252,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3558,60 +4285,101 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
-    rec.checklist = {
-      residentIdentityVerified: Boolean(input.checklist.residentIdentityVerified),
-      requiredDocumentsReviewed: Boolean(input.checklist.requiredDocumentsReviewed),
-      bookingAndDateVerified: Boolean(input.checklist.bookingAndDateVerified),
-      roomBedAllocationConfirmed: Boolean(input.checklist.roomBedAllocationConfirmed),
-      paymentDepositReviewed: Boolean(input.checklist.paymentDepositReviewed),
-      keysAccessHandedOver: Boolean(input.checklist.keysAccessHandedOver),
-      finalCheckInConfirmed: Boolean(input.checklist.finalCheckInConfirmed),
-    };
-    if (cleanDate) rec.actualCheckInDate = cleanDate;
-    rec.internalOwnerNote = input.internalOwnerNote?.trim() || undefined;
-    persistRuntimeOnboardingRecords();
-
-    return buildSuccess(buildOnboardingSummaryItem(booking, property.name), {
-      propertyId: property.id,
-    });
+    try {
+      let dto: OwnerOnboardingSummaryItemDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeOnboardingRecords)],
+        () => {
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            booking.id,
+            property.id,
+            caller.actorLabel,
+          );
+          rec.checklist = {
+            residentIdentityVerified: Boolean(
+              input.checklist.residentIdentityVerified,
+            ),
+            requiredDocumentsReviewed: Boolean(
+              input.checklist.requiredDocumentsReviewed,
+            ),
+            bookingAndDateVerified: Boolean(
+              input.checklist.bookingAndDateVerified,
+            ),
+            roomBedAllocationConfirmed: Boolean(
+              input.checklist.roomBedAllocationConfirmed,
+            ),
+            paymentDepositReviewed: Boolean(
+              input.checklist.paymentDepositReviewed,
+            ),
+            keysAccessHandedOver: Boolean(input.checklist.keysAccessHandedOver),
+            finalCheckInConfirmed: Boolean(
+              input.checklist.finalCheckInConfirmed,
+            ),
+          };
+          if (cleanDate) rec.actualCheckInDate = cleanDate;
+          rec.internalOwnerNote = input.internalOwnerNote?.trim() || undefined;
+          persistRuntimeOnboardingRecords();
+          dto = buildOnboardingSummaryItem(booking, property.name, caller);
+        },
+      );
+      return buildSuccess(dto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Check-in checklist could not be saved and was rolled back atomically.",
+        }),
+        requestId: generateRequestId("RES"),
+      };
+    }
   }
 
   async completeOnboardingCheckIn(
     input: CompleteOnboardingCheckInInput,
   ): Promise<ApiResponse<OwnerOnboardingSummaryItemDto>> {
     hydrateRuntimeStore();
-
-    if (
-      input.idempotencyKey &&
-      processedOnboardingCheckInMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedOnboardingCheckInMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
-      );
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to check in residents for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
-    const booking = runtimeBookings.find((b) => b.id === input.bookingId.trim());
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:ci:${input.bookingId}`;
+    if (input.idempotencyKey) {
+      const cached = onboardingCheckInIdempotency.get(
+        caller,
+        "completeOnboardingCheckIn",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
+    }
+
+    const booking = runtimeBookings.find(
+      (b) => b.orgId === caller.orgId && b.id === input.bookingId.trim(),
+    );
     if (!booking) {
       return {
         success: false,
@@ -3621,7 +4389,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (booking.propertyId !== input.propertyId) {
+    if (booking.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -3671,7 +4439,10 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const resident = runtimeResidents.find(
-      (r) => r.sourceBookingId === booking.id && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.sourceBookingId === booking.id &&
+        r.propertyId === property.id,
     );
     if (!resident) {
       return {
@@ -3693,9 +4464,13 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const rec = upsertOnboardingRecord(booking.id, property.id);
+    const preRec = getOrCreateOnboardingRecord(
+      booking,
+      resident,
+      caller.actorLabel,
+    );
 
-    const rejectedMandatory = rec.documents.filter(
+    const rejectedMandatory = preRec.documents.filter(
       (d) => d.isMandatory && d.status === "REJECTED",
     );
     if (rejectedMandatory.length > 0) {
@@ -3707,7 +4482,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    const unverifiedMandatory = rec.documents.filter(
+    const unverifiedMandatory = preRec.documents.filter(
       (d) => d.isMandatory && d.status !== "VERIFIED",
     );
     if (unverifiedMandatory.length > 0) {
@@ -3732,7 +4507,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (!rec.roomAllocationVerified) {
+    if (!preRec.roomAllocationVerified) {
       return {
         success: false,
         error: createApiErrorDetail(422, {
@@ -3754,7 +4529,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (!rec.paymentReviewed) {
+    if (!preRec.paymentReviewed) {
       return {
         success: false,
         error: createApiErrorDetail(422, {
@@ -3817,117 +4592,153 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const room = allocationCheck.room;
-    const bookingSnapshot = cloneData(booking);
-    const residentSnapshot = cloneData(resident);
-    const roomSnapshot = cloneData(room);
-    const onboardingSnapshot = cloneData(rec);
-
     const nowIso = new Date().toISOString();
-    const actorLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const actorLabel = caller.actorLabel;
     const cleanNote = input.internalOwnerNote?.trim() || undefined;
+    const roomId = allocationCheck.room.id;
+    let resultDto: OwnerOnboardingSummaryItemDto | undefined;
 
     try {
-      // Step 1: Activate resident stay & actual check-in date (without touching Finance!)
-      const prevResidentStatus = resident.residentStatus;
-      resident.residentStatus = "ACTIVE";
-      resident.moveInDate = cleanActualCheckIn;
-      resident.assignedRoomId = booking.assignedRoomId;
-      resident.assignedRoomNo = booking.assignedRoomNo;
-      resident.assignedBedId = booking.assignedBedId;
-      resident.assignedBedLabel = booking.assignedBedLabel;
-      resident.assignedBedCode = booking.assignedBedCode;
-      resident.updatedAtIso = nowIso;
-      resident.activityLog.push({
-        id: `res_act_ci_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel,
-        action: `Check-in completed via onboarding (${rec.onboardingReference})`,
-        fromStatus: prevResidentStatus,
-        toStatus: "ACTIVE",
-        note: [
-          `Actual check-in: ${cleanActualCheckIn}`,
-          `${booking.assignedRoomNo}${booking.assignedBedLabel ? ` · ${booking.assignedBedLabel}` : ""}`,
-          cleanNote,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-      });
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeBookings),
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeOnboardingRecords),
+        ],
+        () => {
+          const liveBooking = runtimeBookings.find(
+            (b) =>
+              b.orgId === caller.orgId &&
+              b.id === booking.id &&
+              b.propertyId === property.id,
+          )!;
+          const liveResident = runtimeResidents.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === resident.id &&
+              r.propertyId === property.id,
+          )!;
+          const liveRoom = runtimeRooms.find(
+            (rm) =>
+              rm.orgId === caller.orgId &&
+              rm.id === roomId &&
+              rm.propertyId === property.id,
+          )!;
+          const rec = upsertOnboardingRecord(
+            caller.orgId,
+            liveBooking.id,
+            property.id,
+            actorLabel,
+          );
 
-      if (input.simulateFailure) {
-        throw new Error(
-          "Simulated atomic onboarding check-in failure mid-transaction.",
-        );
-      }
+          // Step 1: Activate resident stay & actual check-in date (without touching Finance!)
+          const prevResidentStatus = liveResident.residentStatus;
+          liveResident.residentStatus = "ACTIVE";
+          liveResident.moveInDate = cleanActualCheckIn;
+          liveResident.assignedRoomId = liveBooking.assignedRoomId;
+          liveResident.assignedRoomNo = liveBooking.assignedRoomNo;
+          liveResident.assignedBedId = liveBooking.assignedBedId;
+          liveResident.assignedBedLabel = liveBooking.assignedBedLabel;
+          liveResident.assignedBedCode = liveBooking.assignedBedCode;
+          liveResident.updatedAtIso = nowIso;
+          liveResident.activityLog.push({
+            id: `res_act_ci_${Date.now().toString(36)}`,
+            timestampIso: nowIso,
+            actorLabel,
+            action: `Check-in completed via onboarding (${rec.onboardingReference})`,
+            fromStatus: prevResidentStatus,
+            toStatus: "ACTIVE",
+            note: [
+              `Actual check-in: ${cleanActualCheckIn}`,
+              `${liveBooking.assignedRoomNo}${liveBooking.assignedBedLabel ? ` · ${liveBooking.assignedBedLabel}` : ""}`,
+              cleanNote,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          });
 
-      // Step 2: Synchronize physical room/bed occupancy -> OCCUPIED
-      if (booking.occupancyMode === "EXCLUSIVE_ROOM") {
-        for (const bed of room.beds) {
-          if (bed.state === "BLOCKED") {
-            throw new Error("Blocked bed found during exclusive check-in.");
+          if (input.simulateFailure) {
+            throw new Error(
+              "Simulated atomic onboarding check-in failure mid-transaction.",
+            );
           }
-          bed.state = "OCCUPIED";
-        }
-      } else {
-        const bed = room.beds.find((b) => b.id === booking.assignedBedId);
-        if (!bed || bed.state === "BLOCKED" || bed.state === "OCCUPIED") {
-          throw new Error("Assigned bed unavailable during atomic check-in.");
-        }
-        bed.state = "OCCUPIED";
-      }
-      recalculateRoomAvailableCount(room);
 
-      // Step 3: Update linked booking -> CHECKED_IN
-      const prevBookingStatus = booking.bookingStatus;
-      booking.bookingStatus = "CHECKED_IN";
-      booking.updatedAtIso = nowIso;
-      booking.activityLog.push({
-        id: `act_ci_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel,
-        action: "Guest checked in",
-        fromStatus: prevBookingStatus,
-        toStatus: "CHECKED_IN",
-        note: `Completed via Onboarding ${rec.onboardingReference} (${cleanActualCheckIn}). Bed marked Occupied.`,
-      });
+          // Step 2: Synchronize physical room/bed occupancy -> OCCUPIED
+          if (liveBooking.occupancyMode === "EXCLUSIVE_ROOM") {
+            for (const bed of liveRoom.beds) {
+              if (bed.state === "BLOCKED") {
+                throw new Error("Blocked bed found during exclusive check-in.");
+              }
+              bed.state = "OCCUPIED";
+            }
+          } else {
+            const bed = liveRoom.beds.find(
+              (b) => b.id === liveBooking.assignedBedId,
+            );
+            if (!bed || bed.state === "BLOCKED" || bed.state === "OCCUPIED") {
+              throw new Error(
+                "Assigned bed unavailable during atomic check-in.",
+              );
+            }
+            bed.state = "OCCUPIED";
+          }
+          recalculateRoomAvailableCount(liveRoom);
 
-      // Step 4: Finalize onboarding metadata & internal audit trail
-      rec.residentId = resident.id;
-      rec.bookingVerified = true;
-      rec.residentInfoVerified = true;
-      rec.roomAllocationVerified = true;
-      rec.paymentReviewed = true;
-      rec.checklist = normalizedChecklist;
-      rec.actualCheckInDate = cleanActualCheckIn;
-      rec.internalOwnerNote = cleanNote;
-      rec.checkInCompletedAtIso = nowIso;
-      rec.checkInCompletedBy = actorLabel;
+          // Step 3: Update linked booking -> CHECKED_IN
+          const prevBookingStatus = liveBooking.bookingStatus;
+          liveBooking.bookingStatus = "CHECKED_IN";
+          liveBooking.updatedAtIso = nowIso;
+          liveBooking.activityLog.push({
+            id: `act_ci_${Date.now().toString(36)}`,
+            timestampIso: nowIso,
+            actorLabel,
+            action: "Guest checked in",
+            fromStatus: prevBookingStatus,
+            toStatus: "CHECKED_IN",
+            note: `Completed via Onboarding ${rec.onboardingReference} (${cleanActualCheckIn}). Bed marked Occupied.`,
+          });
 
-      persistRuntimeRooms();
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeOnboardingRecords();
+          // Step 4: Finalize onboarding metadata & internal audit trail
+          rec.residentId = liveResident.id;
+          rec.bookingVerified = true;
+          rec.residentInfoVerified = true;
+          rec.roomAllocationVerified = true;
+          rec.paymentReviewed = true;
+          rec.checklist = normalizedChecklist;
+          rec.actualCheckInDate = cleanActualCheckIn;
+          rec.internalOwnerNote = cleanNote;
+          rec.checkInCompletedAtIso = nowIso;
+          rec.checkInCompletedBy = actorLabel;
 
-      const resultDto = buildOnboardingSummaryItem(booking, property.name);
-      if (input.idempotencyKey) {
-        processedOnboardingCheckInMutations.set(
+          persistRuntimeRooms();
+          persistRuntimeBookings();
+          persistRuntimeResidents();
+          persistRuntimeOnboardingRecords();
+
+          resultDto = buildOnboardingSummaryItem(
+            liveBooking,
+            property.name,
+            caller,
+          );
+        },
+      );
+
+      if (input.idempotencyKey && resultDto) {
+        onboardingCheckInIdempotency.set(
+          caller,
+          "completeOnboardingCheckIn",
+          scopeKey,
           input.idempotencyKey,
-          cloneData(resultDto),
+          resultDto,
         );
       }
 
-      return buildSuccess(resultDto, { propertyId: property.id });
+      return buildSuccess(resultDto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
     } catch {
-      Object.assign(booking, bookingSnapshot);
-      Object.assign(resident, residentSnapshot);
-      Object.assign(room, roomSnapshot);
-      Object.assign(rec, onboardingSnapshot);
-
-      persistRuntimeRooms();
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeOnboardingRecords();
-
       return {
         success: false,
         error: createApiErrorDetail(500, {
@@ -3947,29 +4758,27 @@ export class MockResidentRepository implements IResidentRepository {
     },
   ): Promise<ApiResponse<OwnerRenewalListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to view stay renewals for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
+    const { caller, property } = access.data;
     const scopedAll = runtimeResidentRenewalRequests
-      .filter((r) => r.propertyId === propertyId)
+      .filter((r) => r.orgId === caller.orgId && r.propertyId === property.id)
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
-      .map((r) => buildOwnerRenewalViewDto(r, property.name));
+      .map((r) => buildOwnerRenewalViewDto(r, property.name, caller));
 
     const pendingCount = scopedAll.filter(
       (i) => i.status === "PENDING_OWNER_REVIEW",
@@ -4006,7 +4815,7 @@ export class MockResidentRepository implements IResidentRepository {
         withdrawnCount,
         expiredCount,
       },
-      { propertyId },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -4015,26 +4824,25 @@ export class MockResidentRepository implements IResidentRepository {
     renewalId: string,
   ): Promise<ApiResponse<OwnerRenewalRequestViewDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message: "Owner account is not authorized for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
+    const { caller, property } = access.data;
     const req = runtimeResidentRenewalRequests.find(
-      (r) => r.id === renewalId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === renewalId.trim(),
     );
     if (!req) {
       return {
@@ -4045,7 +4853,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -4056,8 +4864,9 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    return buildSuccess(buildOwnerRenewalViewDto(req, property.name), {
-      propertyId,
+    return buildSuccess(buildOwnerRenewalViewDto(req, property.name, caller), {
+      propertyId: property.id,
+      orgId: caller.orgId,
     });
   }
 
@@ -4065,38 +4874,42 @@ export class MockResidentRepository implements IResidentRepository {
     input: ReviewOwnerRenewalInput,
   ): Promise<ApiResponse<OwnerRenewalRequestViewDto>> {
     hydrateRuntimeStore();
-
-    if (
-      input.idempotencyKey &&
-      processedRenewalReviewMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedRenewalReviewMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
-      );
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "stay.checkin",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, { message: "Property not found." }),
-        requestId: generateRequestId("RES"),
-      };
-    }
-    if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(input.propertyId)) {
-      return {
-        success: false,
-        error: createApiErrorDetail(403, {
-          message:
-            "Owner account is not authorized to review renewals for this property.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("RES"),
       };
     }
 
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:ren_rev:${input.renewalId}`;
+    if (input.idempotencyKey) {
+      const cached = renewalReviewIdempotency.get(
+        caller,
+        "reviewResidentRenewal",
+        scopeKey,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
+    }
+
     const req = runtimeResidentRenewalRequests.find(
-      (r) => r.id === input.renewalId.trim(),
+      (r) => r.orgId === caller.orgId && r.id === input.renewalId.trim(),
     );
     if (!req) {
       return {
@@ -4107,7 +4920,7 @@ export class MockResidentRepository implements IResidentRepository {
         requestId: generateRequestId("RES"),
       };
     }
-    if (req.propertyId !== input.propertyId) {
+    if (req.propertyId !== property.id) {
       return {
         success: false,
         error: createApiErrorDetail(403, {
@@ -4139,7 +4952,7 @@ export class MockResidentRepository implements IResidentRepository {
     }
 
     const nowIso = new Date().toISOString();
-    const reviewerLabel = `${MOCK_SESSIONS.owner.displayName} (Owner)`;
+    const reviewerLabel = caller.actorLabel;
     const cleanInternalNote = input.internalOwnerNote?.trim() || undefined;
 
     if (input.decision === "REJECTED") {
@@ -4168,45 +4981,89 @@ export class MockResidentRepository implements IResidentRepository {
         };
       }
 
-      req.status = "REJECTED";
-      req.rejectionReason = cleanReason;
-      req.reviewedAtIso = nowIso;
-      req.reviewedBy = reviewerLabel;
-      req.internalOwnerNote = cleanInternalNote;
+      let rejectedDto: OwnerRenewalRequestViewDto | undefined;
+      try {
+        executeWithStoreRollback(
+          [
+            snapshotArrayStore(runtimeResidents),
+            snapshotArrayStore(runtimeResidentRenewalRequests),
+          ],
+          () => {
+            const liveReq = runtimeResidentRenewalRequests.find(
+              (r) =>
+                r.orgId === caller.orgId &&
+                r.id === req.id &&
+                r.propertyId === property.id,
+            )!;
+            liveReq.status = "REJECTED";
+            liveReq.rejectionReason = cleanReason;
+            liveReq.reviewedAtIso = nowIso;
+            liveReq.reviewedBy = reviewerLabel;
+            liveReq.internalOwnerNote = cleanInternalNote;
 
-      const linkedResident = runtimeResidents.find(
-        (r) => r.id === req.residentId && r.propertyId === input.propertyId,
-      );
-      if (linkedResident) {
-        linkedResident.activityLog.unshift({
-          id: `res_act_ren_rej_${Date.now().toString(36)}`,
-          timestampIso: nowIso,
-          actorLabel: reviewerLabel,
-          action: `Rejected stay extension request ${req.requestReference}`,
-          note: `Stay remains unchanged through ${req.previousEndDate}.`,
-        });
-        linkedResident.updatedAtIso = nowIso;
-        persistRuntimeResidents();
-      }
+            const linkedResident = runtimeResidents.find(
+              (r) =>
+                r.orgId === caller.orgId &&
+                r.id === liveReq.residentId &&
+                r.propertyId === property.id,
+            );
+            if (linkedResident) {
+              linkedResident.activityLog.unshift({
+                id: `res_act_ren_rej_${Date.now().toString(36)}`,
+                timestampIso: nowIso,
+                actorLabel: reviewerLabel,
+                action: `Rejected stay extension request ${liveReq.requestReference}`,
+                note: `Stay remains unchanged through ${liveReq.previousEndDate}.`,
+              });
+              linkedResident.updatedAtIso = nowIso;
+              persistRuntimeResidents();
+            }
 
-      persistRuntimeRenewalRequests();
-
-      const rejectedDto = buildOwnerRenewalViewDto(req, property.name);
-      if (input.idempotencyKey) {
-        processedRenewalReviewMutations.set(
-          input.idempotencyKey,
-          cloneData(rejectedDto),
+            persistRuntimeRenewalRequests();
+            rejectedDto = buildOwnerRenewalViewDto(
+              liveReq,
+              property.name,
+              caller,
+            );
+          },
         );
+        if (input.idempotencyKey && rejectedDto) {
+          renewalReviewIdempotency.set(
+            caller,
+            "reviewResidentRenewal",
+            scopeKey,
+            input.idempotencyKey,
+            rejectedDto,
+          );
+        }
+        return buildSuccess(rejectedDto!, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+        });
+      } catch {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Stay extension rejection failed and was rolled back atomically. Existing stay dates remain unchanged.",
+          }),
+          requestId: generateRequestId("RES"),
+        };
       }
-      return buildSuccess(rejectedDto, { propertyId: input.propertyId });
     }
 
     // APPROVAL PATH
     const resident = runtimeResidents.find(
-      (r) => r.id === req.residentId && r.propertyId === input.propertyId,
+      (r) =>
+        r.orgId === caller.orgId &&
+        r.id === req.residentId &&
+        r.propertyId === property.id,
     );
     const booking = runtimeBookings.find(
-      (b) => b.id === req.bookingId && b.propertyId === input.propertyId,
+      (b) =>
+        b.orgId === caller.orgId &&
+        b.id === req.bookingId &&
+        b.propertyId === property.id,
     );
 
     if (!resident || resident.residentStatus !== "ACTIVE") {
@@ -4282,7 +5139,7 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    const preDto = buildOwnerRenewalViewDto(req, property.name);
+    const preDto = buildOwnerRenewalViewDto(req, property.name, caller);
     if (preDto.financialReview.requiresManualReview) {
       return {
         success: false,
@@ -4293,68 +5150,95 @@ export class MockResidentRepository implements IResidentRepository {
       };
     }
 
-    // Atomic transaction with pre-mutation snapshots (booking, resident, renewal request)
-    const bookingSnapshot = cloneData(booking);
-    const residentSnapshot = cloneData(resident);
-    const reqSnapshot = cloneData(req);
-
+    let approvedDto: OwnerRenewalRequestViewDto | undefined;
     try {
-      const prevEnd = booking.expectedMoveOutDate ?? req.previousEndDate;
-      booking.expectedMoveOutDate = req.requestedNewEndDate;
-      booking.updatedAtIso = nowIso;
-      booking.activityLog.push({
-        id: `act_ren_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: reviewerLabel,
-        action: `Stay extended via renewal ${req.requestReference}`,
-        fromStatus: booking.bookingStatus,
-        toStatus: booking.bookingStatus,
-        note: `Planned stay end date updated from ${prevEnd} to ${req.requestedNewEndDate} (+${req.additionalDays} days). Bed allocation & check-in date preserved.`,
-      });
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeBookings),
+          snapshotArrayStore(runtimeResidents),
+          snapshotArrayStore(runtimeResidentRenewalRequests),
+        ],
+        () => {
+          const liveReq = runtimeResidentRenewalRequests.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === req.id &&
+              r.propertyId === property.id,
+          )!;
+          const liveResident = runtimeResidents.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === resident.id &&
+              r.propertyId === property.id,
+          )!;
+          const liveBooking = runtimeBookings.find(
+            (b) =>
+              b.orgId === caller.orgId &&
+              b.id === booking.id &&
+              b.propertyId === property.id,
+          )!;
 
-      if (input.simulateFailure) {
-        throw new Error(
-          "Simulated renewal approval failure mid-transaction.",
-        );
-      }
+          const prevEnd = liveBooking.expectedMoveOutDate ?? liveReq.previousEndDate;
+          liveBooking.expectedMoveOutDate = liveReq.requestedNewEndDate;
+          liveBooking.updatedAtIso = nowIso;
+          liveBooking.activityLog.push({
+            id: `act_ren_${Date.now().toString(36)}`,
+            timestampIso: nowIso,
+            actorLabel: reviewerLabel,
+            action: `Stay extended via renewal ${liveReq.requestReference}`,
+            fromStatus: liveBooking.bookingStatus,
+            toStatus: liveBooking.bookingStatus,
+            note: `Planned stay end date updated from ${prevEnd} to ${liveReq.requestedNewEndDate} (+${liveReq.additionalDays} days). Bed allocation & check-in date preserved.`,
+          });
 
-      resident.expectedMoveOutDate = req.requestedNewEndDate;
-      resident.updatedAtIso = nowIso;
-      resident.activityLog.unshift({
-        id: `res_act_ren_ok_${Date.now().toString(36)}`,
-        timestampIso: nowIso,
-        actorLabel: reviewerLabel,
-        action: `Stay extension approved (${req.requestReference})`,
-        note: `Stay end date extended from ${prevEnd} to ${req.requestedNewEndDate}. Original check-in date (${resident.moveInDate}) and room/bed assignment preserved.`,
-      });
+          if (input.simulateFailure) {
+            throw new Error(
+              "Simulated renewal approval failure mid-transaction.",
+            );
+          }
 
-      req.status = "APPROVED";
-      req.reviewedAtIso = nowIso;
-      req.reviewedBy = reviewerLabel;
-      req.internalOwnerNote = cleanInternalNote;
+          liveResident.expectedMoveOutDate = liveReq.requestedNewEndDate;
+          liveResident.updatedAtIso = nowIso;
+          liveResident.activityLog.unshift({
+            id: `res_act_ren_ok_${Date.now().toString(36)}`,
+            timestampIso: nowIso,
+            actorLabel: reviewerLabel,
+            action: `Stay extension approved (${liveReq.requestReference})`,
+            note: `Stay end date extended from ${prevEnd} to ${liveReq.requestedNewEndDate}. Original check-in date (${liveResident.moveInDate}) and room/bed assignment preserved.`,
+          });
 
-      // Note: ZERO payment/refund mutations, ZERO bed reassignment, ZERO resident status change!
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeRenewalRequests();
+          liveReq.status = "APPROVED";
+          liveReq.reviewedAtIso = nowIso;
+          liveReq.reviewedBy = reviewerLabel;
+          liveReq.internalOwnerNote = cleanInternalNote;
 
-      const approvedDto = buildOwnerRenewalViewDto(req, property.name);
-      if (input.idempotencyKey) {
-        processedRenewalReviewMutations.set(
+          // Note: ZERO payment/refund mutations, ZERO bed reassignment, ZERO resident status change!
+          persistRuntimeBookings();
+          persistRuntimeResidents();
+          persistRuntimeRenewalRequests();
+
+          approvedDto = buildOwnerRenewalViewDto(
+            liveReq,
+            property.name,
+            caller,
+          );
+        },
+      );
+
+      if (input.idempotencyKey && approvedDto) {
+        renewalReviewIdempotency.set(
+          caller,
+          "reviewResidentRenewal",
+          scopeKey,
           input.idempotencyKey,
-          cloneData(approvedDto),
+          approvedDto,
         );
       }
-      return buildSuccess(approvedDto, { propertyId: input.propertyId });
+      return buildSuccess(approvedDto!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
     } catch {
-      Object.assign(booking, bookingSnapshot);
-      Object.assign(resident, residentSnapshot);
-      Object.assign(req, reqSnapshot);
-
-      persistRuntimeBookings();
-      persistRuntimeResidents();
-      persistRuntimeRenewalRequests();
-
       return {
         success: false,
         error: createApiErrorDetail(500, {

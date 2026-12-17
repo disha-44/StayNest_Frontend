@@ -221,6 +221,29 @@ export interface RoomCatalogItemDto {
   published: boolean;
 }
 
+export interface PublicRoomCatalogItemDto {
+  id: EntityId;
+  propertyId: EntityId;
+  propertyName: string;
+  locality: string;
+  roomCategoryId?: EntityId;
+  roomCategoryName?: string;
+  roomTypeCode?: string;
+  roomTypeLabel?: string;
+  occupancyMode?: "PER_BED" | "EXCLUSIVE_ROOM";
+  categoryCode: string;
+  categoryLabel: string;
+  coolingCode: string;
+  coolingLabel: string;
+  monthlyRent: number;
+  depositAmount: number;
+  currency: CurrencyCode;
+  description: string;
+  amenityCodes: string[];
+  totalBeds: number;
+  published: true;
+}
+
 export interface OwnerRoomBedDto {
   id: EntityId;
   bedCode: string;
@@ -1304,6 +1327,9 @@ export interface ServiceRequestActivityEntryDto {
   noteText?: string;
   timestampIso: ISODateString;
   actorLabel: string;
+  authorKind?: "RESIDENT" | "STAFF" | "OWNER" | "SYSTEM";
+  authorResidentId?: EntityId;
+  visibility?: "RESIDENT_VISIBLE" | "INTERNAL_ONLY";
 }
 
 export interface OwnerServiceRequestDto {
@@ -1335,6 +1361,8 @@ export interface OwnerServiceRequestDto {
   resolvedAtIso?: ISODateString;
   resolutionNotes?: string;
   createdBy: string;
+  createdByKind?: "RESIDENT" | "STAFF" | "OWNER";
+  createdByResidentId?: EntityId;
   updatedBy: string;
   createdAtIso: ISODateString;
   updatedAtIso: ISODateString;

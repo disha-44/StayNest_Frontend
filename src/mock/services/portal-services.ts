@@ -137,10 +137,10 @@ import type {
   ResidentServiceRequestDto,
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
+  PublicRoomCatalogItemDto,
   ReviewOwnerMealRequestInput,
   ReviewOwnerMoveOutRequestInput,
   ReviewOwnerRenewalInput,
-  RoomCatalogItemDto,
   SaveCmsAmenitiesDraftInput,
   SaveCmsGalleryAssetInput,
   SaveCmsHomepageDraftInput,
@@ -231,7 +231,7 @@ export const roomCatalogService = {
     categoryCode?: string;
     coolingCode?: string;
     search?: string;
-  }): Promise<ApiResponse<RoomCatalogItemDto[]>> {
+  }): Promise<ApiResponse<PublicRoomCatalogItemDto[]>> {
     return roomRepo.listPublicRooms(params);
   },
   listOwnerRooms(

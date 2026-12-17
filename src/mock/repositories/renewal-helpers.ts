@@ -1,4 +1,4 @@
-import { MOCK_SESSIONS } from "@/mock/data/seed";
+import { canCallerAccessProperty, type VerifiedCallerContext } from "@/mock/repositories/tenant-context";
 import {
   runtimeBookings,
   runtimeOnboardingRecords,
@@ -80,7 +80,10 @@ export function evaluateRenewalMoveOutConflict(
   }
 
   const moveOutReqs = runtimeResidentMoveOutRequests.filter(
-    (m) => m.residentId === resident.id && m.propertyId === resident.propertyId,
+    (m) =>
+      m.orgId === resident.orgId &&
+      m.residentId === resident.id &&
+      m.propertyId === resident.propertyId,
   );
 
   const completedMor = moveOutReqs.find(
@@ -137,8 +140,13 @@ export function evaluateRenewalAvailability(
     };
   }
 
-  if (booking.propertyId !== req.propertyId || resident.propertyId !== req.propertyId) {
-    blockers.push("Property mismatch detected between resident, booking, and renewal request.");
+  if (
+    booking.orgId !== req.orgId ||
+    resident.orgId !== req.orgId ||
+    booking.propertyId !== req.propertyId ||
+    resident.propertyId !== req.propertyId
+  ) {
+    blockers.push("Organization or property mismatch detected between resident, booking, and renewal request.");
   }
 
   if (!booking.assignedRoomId || (booking.occupancyMode === "PER_BED" && !booking.assignedBedId)) {
@@ -164,7 +172,10 @@ export function evaluateRenewalAvailability(
   }
 
   const room = runtimeRooms.find(
-    (r) => r.id === booking.assignedRoomId && r.propertyId === booking.propertyId,
+    (r) =>
+      r.orgId === booking.orgId &&
+      r.id === booking.assignedRoomId &&
+      r.propertyId === booking.propertyId,
   );
   if (!room) {
     return {
@@ -189,6 +200,7 @@ export function evaluateRenewalAvailability(
     const conflictBooking = runtimeBookings.find(
       (other) =>
         other.id !== booking.id &&
+        other.orgId === booking.orgId &&
         other.propertyId === booking.propertyId &&
         other.assignedRoomId === room.id &&
         (other.bookingStatus === "PENDING" ||
@@ -211,6 +223,7 @@ export function evaluateRenewalAvailability(
     const otherResident = runtimeResidents.find(
       (other) =>
         other.id !== resident.id &&
+        other.orgId === booking.orgId &&
         other.propertyId === booking.propertyId &&
         other.assignedRoomId === room.id &&
         (other.residentStatus === "RESERVED" ||
@@ -258,6 +271,7 @@ export function evaluateRenewalAvailability(
   const conflictBooking = runtimeBookings.find(
     (other) =>
       other.id !== booking.id &&
+      other.orgId === booking.orgId &&
       other.propertyId === booking.propertyId &&
       other.assignedRoomId === room.id &&
       (other.assignedBedId === bed.id ||
@@ -282,6 +296,7 @@ export function evaluateRenewalAvailability(
   const otherResident = runtimeResidents.find(
     (other) =>
       other.id !== resident.id &&
+      other.orgId === booking.orgId &&
       other.propertyId === booking.propertyId &&
       other.assignedRoomId === room.id &&
       (other.assignedBedId === bed.id || other.occupancyMode === "EXCLUSIVE_ROOM") &&
@@ -315,15 +330,25 @@ export function evaluateRenewalAvailability(
 export function buildOwnerRenewalViewDto(
   req: ResidentRenewalRequestDto,
   propertyName: string,
+  caller?: VerifiedCallerContext,
 ): OwnerRenewalRequestViewDto {
   const resident = runtimeResidents.find(
-    (r) => r.id === req.residentId && r.propertyId === req.propertyId,
+    (r) =>
+      r.orgId === req.orgId &&
+      r.id === req.residentId &&
+      r.propertyId === req.propertyId,
   );
   const booking = runtimeBookings.find(
-    (b) => b.id === req.bookingId && b.propertyId === req.propertyId,
+    (b) =>
+      b.orgId === req.orgId &&
+      b.id === req.bookingId &&
+      b.propertyId === req.propertyId,
   );
   const onboardingRec = runtimeOnboardingRecords.find(
-    (o) => o.bookingId === req.bookingId && o.propertyId === req.propertyId,
+    (o) =>
+      o.orgId === req.orgId &&
+      o.bookingId === req.bookingId &&
+      o.propertyId === req.propertyId,
   );
 
   const availabilityCheck = evaluateRenewalAvailability(req, resident, booking);
@@ -338,6 +363,7 @@ export function buildOwnerRenewalViewDto(
   const recordedPaymentsTotal = runtimePayments
     .filter(
       (p) =>
+        p.orgId === req.orgId &&
         p.propertyId === req.propertyId &&
         (p.recordedStatus as string) === "RECORDED" &&
         (p.bookingId === req.bookingId || (resident && p.residentId === resident.id)),
@@ -358,8 +384,8 @@ export function buildOwnerRenewalViewDto(
   };
 
   const approvalBlockers: string[] = [];
-  if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(req.propertyId)) {
-    approvalBlockers.push("Owner account is not authorized for this property.");
+  if (caller && !canCallerAccessProperty(caller, req.propertyId)) {
+    approvalBlockers.push("Active account is not authorized for this property.");
   }
   if (req.status !== "PENDING_OWNER_REVIEW") {
     approvalBlockers.push(`Request status is already ${req.status}.`);

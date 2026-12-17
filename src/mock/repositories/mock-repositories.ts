@@ -9,6 +9,7 @@ import {
   persistRuntimeRooms,
   runtimeActiveSessionState,
   runtimeBookings,
+  runtimeCmsProperties,
   runtimeInventoryItems,
   runtimeMasters,
   runtimeMealSchedules,
@@ -23,7 +24,10 @@ import {
   runtimeServiceRequests,
 } from "@/mock/repositories/booking-inventory-store";
 import {
+  executeWithStoreRollback,
   listOrgScopedMasters,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
 } from "@/mock/repositories/repository-utils";
 import {
   assertPropertyAccess,
@@ -38,9 +42,7 @@ import {
 } from "@/mock/repositories/tenant-context";
 import {
   MOCK_DYNAMIC_MASTER_CATEGORIES,
-  MOCK_MASTERS,
   MOCK_PLATFORM_ADMIN_ACCOUNT,
-  MOCK_PROPERTIES,
   MOCK_REVENUE_TREND_BY_PROPERTY,
   MOCK_STAFF_SUMMARY,
 } from "@/mock/data/seed";
@@ -64,6 +66,7 @@ import type {
   OwnerRoomInventoryQueryParams,
   OwnerRoomInventoryResultDto,
   PropertySummaryDto,
+  PublicRoomCatalogItemDto,
   ResidentDemoAccountDto,
   ResidentPortalSummaryDto,
   RoomCatalogItemDto,
@@ -77,7 +80,7 @@ function cloneData<T>(value: T): T {
   return structuredClone(value);
 }
 
-const processedRoomMutations = new Map<string, OwnerPhysicalRoomDto>();
+const roomMutationIdempotency = new TenantIdempotencyCache<OwnerPhysicalRoomDto>();
 
 function resolveListingStatus(room: RoomCatalogItemDto): RoomListingStatus {
   if (room.listingStatus) return room.listingStatus;
@@ -108,8 +111,8 @@ function mapCatalogRoomToOwnerRoom(
   const heldBeds = mappedBeds.filter((b) => b.state === "HELD").length;
   const blockedBeds = mappedBeds.filter((b) => b.state === "BLOCKED").length;
 
-  const roomTypeMaster = MOCK_MASTERS.find(
-    (m) => m.group === "ROOM_TYPE" && m.code === (room.roomTypeCode ?? "STANDARD"),
+  const roomTypeMaster = listOrgScopedMasters(property.orgId, "ROOM_TYPE", false).find(
+    (m) => m.code === (room.roomTypeCode ?? "STANDARD"),
   );
 
   return {
@@ -296,27 +299,71 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     categoryCode?: string;
     coolingCode?: string;
     search?: string;
-  }): Promise<ApiResponse<RoomCatalogItemDto[]>> {
+  }): Promise<ApiResponse<PublicRoomCatalogItemDto[]>> {
     hydrateRuntimeStore();
     const query = params?.search?.trim().toLowerCase() ?? "";
 
-    const filtered = runtimeRooms.filter((room) => {
-      if (!room.published) return false;
+    const filtered: PublicRoomCatalogItemDto[] = [];
+    for (const room of runtimeRooms) {
+      if (resolveListingStatus(room) !== "PUBLISHED" || !room.published) continue;
       if (params?.propertyId && params.propertyId !== "ALL" && room.propertyId !== params.propertyId) {
-        return false;
+        continue;
       }
       if (params?.categoryCode && params.categoryCode !== "ALL" && room.categoryCode !== params.categoryCode) {
-        return false;
+        continue;
       }
       if (params?.coolingCode && params.coolingCode !== "ALL" && room.coolingCode !== params.coolingCode) {
-        return false;
+        continue;
       }
+
+      const property = runtimeProperties.find((p) => p.id === room.propertyId);
+      if (!property || property.status !== "ACTIVE" || !property.published) {
+        continue;
+      }
+
+      const cmsRecord = runtimeCmsProperties.find((c) => c.propertyId === property.id);
+      if (cmsRecord) {
+        if (cmsRecord.publicationStatus !== "PUBLISHED" || !cmsRecord.published) {
+          continue;
+        }
+        if (room.roomCategoryId) {
+          const matchingCmsCat = cmsRecord.published.roomCategories.find(
+            (rc) => rc.id === room.roomCategoryId,
+          );
+          if (matchingCmsCat && matchingCmsCat.publicationStatus !== "PUBLISHED") {
+            continue;
+          }
+        }
+      }
+
       if (query) {
-        const haystack = `${room.roomNo} ${room.propertyName} ${room.locality} ${room.categoryLabel} ${room.coolingLabel}`.toLowerCase();
-        if (!haystack.includes(query)) return false;
+        const haystack = `${property.name} ${property.locality} ${property.city} ${room.roomCategoryName ?? ""} ${room.roomTypeLabel ?? ""} ${room.categoryLabel} ${room.coolingLabel} ${room.description}`.toLowerCase();
+        if (!haystack.includes(query)) continue;
       }
-      return true;
-    });
+
+      filtered.push({
+        id: room.id,
+        propertyId: property.id,
+        propertyName: property.name,
+        locality: `${property.locality}, ${property.city}`,
+        roomTypeCode: room.roomTypeCode,
+        roomTypeLabel: room.roomTypeLabel,
+        roomCategoryId: room.roomCategoryId,
+        roomCategoryName: room.roomCategoryName,
+        occupancyMode: room.occupancyMode,
+        categoryCode: room.categoryCode,
+        categoryLabel: room.categoryLabel,
+        coolingCode: room.coolingCode,
+        coolingLabel: room.coolingLabel,
+        monthlyRent: room.monthlyRent,
+        depositAmount: room.depositAmount,
+        currency: room.currency,
+        description: room.description,
+        amenityCodes: [...room.amenityCodes],
+        totalBeds: room.beds.length,
+        published: true,
+      });
+    }
 
     return buildSuccess(filtered, {
       pagination: {
@@ -334,20 +381,26 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     params: OwnerRoomInventoryQueryParams,
   ): Promise<ApiResponse<OwnerRoomInventoryResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: params.propertyId,
+      requiredPermission: "room.publish",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: "The selected property could not be found.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("MOCK"),
       };
     }
 
+    const { caller, property } = access.data;
     const roomCategories = getPropertyRoomCategoryOptions(property);
     const allPropertyRooms = runtimeRooms
-      .filter((r) => r.propertyId === property.id)
+      .filter((r) => r.orgId === caller.orgId && r.propertyId === property.id)
       .map((r) => mapCatalogRoomToOwnerRoom(r, property, roomCategories));
 
     const totalRooms = allPropertyRooms.length;
@@ -457,9 +510,25 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     roomId: string,
   ): Promise<ApiResponse<OwnerPhysicalRoomDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    const room = runtimeRooms.find((r) => r.id === roomId && r.propertyId === propertyId);
-    if (!property || !room) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "room.publish",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const room = runtimeRooms.find((r) => r.id === roomId);
+    if (!room) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
@@ -468,10 +537,20 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
         requestId: generateRequestId("MOCK"),
       };
     }
+    if (room.orgId !== caller.orgId || room.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "You do not have permission to access this physical room.",
+        }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
 
     const categories = getPropertyRoomCategoryOptions(property);
     return buildSuccess(mapCatalogRoomToOwnerRoom(room, property, categories), {
       propertyId: property.id,
+      orgId: caller.orgId,
     });
   }
 
@@ -479,17 +558,41 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     input: SaveOwnerPhysicalRoomInput,
   ): Promise<ApiResponse<OwnerPhysicalRoomDto>> {
     hydrateRuntimeStore();
-    await new Promise((resolve) => setTimeout(resolve, 180));
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "room.publish",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("MOCK"),
+      };
+    }
 
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:${input.roomId ?? "create"}`;
     if (input.idempotencyKey) {
-      const existingResult = processedRoomMutations.get(input.idempotencyKey);
+      const existingResult = roomMutationIdempotency.get(
+        caller,
+        "saveOwnerRoom",
+        scopeKey,
+        input.idempotencyKey,
+      );
       if (existingResult) {
         return buildSuccess(existingResult, {
           propertyId: existingResult.propertyId,
+          orgId: caller.orgId,
           idempotentReplay: true,
         });
       }
     }
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
 
     if (input.simulateFailure) {
       return {
@@ -497,17 +600,6 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
         error: createApiErrorDetail(409, {
           message:
             "Simulated server save failure (demo). Your entered room values remain intact so you can retry.",
-        }),
-        requestId: generateRequestId("MOCK"),
-      };
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: "The selected property could not be found.",
         }),
         requestId: generateRequestId("MOCK"),
       };
@@ -582,6 +674,7 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
 
     const duplicateRoom = runtimeRooms.find(
       (r) =>
+        r.orgId === caller.orgId &&
         r.propertyId === property.id &&
         r.id !== input.roomId &&
         r.roomNo.trim().toLowerCase() === normalizedRoomNo.toLowerCase(),
@@ -605,26 +698,34 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
     const selectedCategory =
       categories.find((c) => c.id === input.roomCategoryId) ?? categories[0];
 
-    const roomTypeMaster = MOCK_MASTERS.find(
-      (m) => m.group === "ROOM_TYPE" && m.code === input.roomTypeCode,
+    const roomTypeMaster = listOrgScopedMasters(caller.orgId, "ROOM_TYPE", true).find(
+      (m) => m.code === input.roomTypeCode,
     );
-    const sharingMaster = MOCK_MASTERS.find(
-      (m) => m.group === "ROOM_CATEGORY" && m.code === input.sharingCode,
+    const sharingMaster = listOrgScopedMasters(caller.orgId, "ROOM_CATEGORY", true).find(
+      (m) => m.code === input.sharingCode,
     );
-    const coolingMaster = MOCK_MASTERS.find(
-      (m) => m.group === "COOLING_TYPE" && m.code === input.coolingCode,
+    const coolingMaster = listOrgScopedMasters(caller.orgId, "COOLING_TYPE", true).find(
+      (m) => m.code === input.coolingCode,
     );
 
     let targetIndex = -1;
     if (input.roomId) {
-      targetIndex = runtimeRooms.findIndex(
-        (r) => r.id === input.roomId && r.propertyId === property.id,
-      );
+      targetIndex = runtimeRooms.findIndex((r) => r.id === input.roomId);
       if (targetIndex === -1) {
         return {
           success: false,
           error: createApiErrorDetail(404, {
             message: "The room you are trying to edit no longer exists in this property.",
+          }),
+          requestId: generateRequestId("MOCK"),
+        };
+      }
+      const existingTarget = runtimeRooms[targetIndex];
+      if (existingTarget.orgId !== caller.orgId || existingTarget.propertyId !== property.id) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "You do not have permission to modify this physical room.",
           }),
           requestId: generateRequestId("MOCK"),
         };
@@ -730,18 +831,37 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
       published: input.listingStatus === "PUBLISHED",
     };
 
-    if (targetIndex >= 0) {
-      runtimeRooms[targetIndex] = savedRecord;
-    } else {
-      runtimeRooms.unshift(savedRecord);
+    try {
+      executeWithStoreRollback([snapshotArrayStore(runtimeRooms)], () => {
+        if (targetIndex >= 0) {
+          runtimeRooms[targetIndex] = savedRecord;
+        } else {
+          runtimeRooms.unshift(savedRecord);
+        }
+        persistRuntimeRooms();
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save room inventory due to a persistence failure. No partial room updates were committed.",
+        }),
+        requestId: generateRequestId("MOCK"),
+      };
     }
 
-    persistRuntimeRooms();
     const dto = mapCatalogRoomToOwnerRoom(savedRecord, property, categories);
     if (input.idempotencyKey) {
-      processedRoomMutations.set(input.idempotencyKey, cloneData(dto));
+      roomMutationIdempotency.set(
+        caller,
+        "saveOwnerRoom",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(dto),
+      );
     }
-    return buildSuccess(dto, { propertyId: property.id });
+    return buildSuccess(dto, { propertyId: property.id, orgId: caller.orgId });
   }
 }
 

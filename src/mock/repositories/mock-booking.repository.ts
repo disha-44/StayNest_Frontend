@@ -5,7 +5,6 @@ import {
   getTodayIsoDate,
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   getPropertyRoomCategoryOptions,
   hydrateRuntimeStore,
@@ -19,6 +18,12 @@ import {
   runtimeResidents,
   runtimeRooms,
 } from "@/mock/repositories/booking-inventory-store";
+import {
+  executeWithStoreRollback,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import { requireOwnerOrStaffAccess } from "@/mock/repositories/tenant-context";
 import type { IBookingRepository } from "@/mock/repositories/interfaces";
 import type { ApiResponse } from "@/types/api";
 import type {
@@ -34,7 +39,7 @@ import type {
 } from "@/types/entities";
 
 const OPEN_ENDED_SENTINEL = "9999-12-31";
-const processedBookingMutations = new Map<string, OwnerBookingDto>();
+const bookingMutationIdempotency = new TenantIdempotencyCache<OwnerBookingDto>();
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -72,6 +77,7 @@ function isAllocationHoldingStatus(status: OwnerBookingStatus): boolean {
 }
 
 function validateAndCheckRoomBedAllocation({
+  orgId,
   propertyId,
   occupancyMode,
   assignedRoomId,
@@ -81,6 +87,7 @@ function validateAndCheckRoomBedAllocation({
   excludeBookingId,
   allowedCurrentBedStates = ["AVAILABLE"],
 }: {
+  orgId: string;
   propertyId: string;
   occupancyMode: "PER_BED" | "EXCLUSIVE_ROOM";
   assignedRoomId?: string;
@@ -96,7 +103,7 @@ function validateAndCheckRoomBedAllocation({
       bed?: RoomCatalogItemDto["beds"][number];
       bedLabel?: string;
     }
-  | { ok: false; status: 409 | 422; message: string; fieldErrors?: Record<string, string[]> } {
+  | { ok: false; status: 403 | 409 | 422; message: string; fieldErrors?: Record<string, string[]> } {
   if (!assignedRoomId) {
     if (assignedBedId) {
       return {
@@ -112,6 +119,13 @@ function validateAndCheckRoomBedAllocation({
   }
 
   const room = runtimeRooms.find((r) => r.id === assignedRoomId);
+  if (room && room.orgId !== orgId) {
+    return {
+      ok: false,
+      status: 403,
+      message: "You do not have permission to assign a room from another organization.",
+    };
+  }
   if (!room || room.propertyId !== propertyId) {
     return {
       ok: false,
@@ -143,6 +157,7 @@ function validateAndCheckRoomBedAllocation({
     const overlappingRoomBooking = runtimeBookings.find(
       (existing) =>
         existing.id !== excludeBookingId &&
+        existing.orgId === orgId &&
         existing.propertyId === propertyId &&
         existing.assignedRoomId === room.id &&
         isAllocationHoldingStatus(existing.bookingStatus) &&
@@ -216,6 +231,7 @@ function validateAndCheckRoomBedAllocation({
   const overlappingBooking = runtimeBookings.find(
     (existing) =>
       existing.id !== excludeBookingId &&
+      existing.orgId === orgId &&
       existing.propertyId === propertyId &&
       existing.assignedRoomId === room.id &&
       (existing.assignedBedId === targetBed.id ||
@@ -250,11 +266,19 @@ function validateAndCheckRoomBedAllocation({
 }
 
 function applyBedStateForBooking(
-  booking: Pick<OwnerBookingDto, "assignedRoomId" | "assignedBedId" | "occupancyMode">,
+  booking: Pick<
+    OwnerBookingDto,
+    "orgId" | "propertyId" | "assignedRoomId" | "assignedBedId" | "occupancyMode"
+  >,
   nextState: "AVAILABLE" | "HELD" | "OCCUPIED",
 ): void {
   if (!booking.assignedRoomId) return;
-  const room = runtimeRooms.find((r) => r.id === booking.assignedRoomId);
+  const room = runtimeRooms.find(
+    (r) =>
+      r.id === booking.assignedRoomId &&
+      r.orgId === booking.orgId &&
+      r.propertyId === booking.propertyId,
+  );
   if (!room) return;
 
   if (booking.occupancyMode === "EXCLUSIVE_ROOM") {
@@ -281,20 +305,28 @@ export class MockBookingRepository implements IBookingRepository {
     params: OwnerBookingQueryParams,
   ): Promise<ApiResponse<OwnerBookingListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: params.propertyId,
+      requiredPermission: "booking.create",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: "The selected property could not be found.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("BK"),
       };
     }
 
-    const propertyBookings = runtimeBookings.filter((b) => b.propertyId === property.id);
+    const { caller, property } = access.data;
+    const propertyBookings = runtimeBookings.filter(
+      (b) => b.orgId === caller.orgId && b.propertyId === property.id,
+    );
     const propertyInquiries = runtimePublicInquiries
-      .filter((inq) => inq.propertyId === property.id)
+      .filter((inq) => inq.orgId === caller.orgId && inq.propertyId === property.id)
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
 
     const roomCategories = getPropertyRoomCategoryOptions(property);
@@ -412,9 +444,24 @@ export class MockBookingRepository implements IBookingRepository {
     bookingId: string,
   ): Promise<ApiResponse<OwnerBookingDto>> {
     hydrateRuntimeStore();
-    const found = runtimeBookings.find(
-      (b) => b.propertyId === propertyId && b.id === bookingId,
-    );
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "booking.create",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const found = runtimeBookings.find((b) => b.id === bookingId);
     if (!found) {
       return {
         success: false,
@@ -424,46 +471,84 @@ export class MockBookingRepository implements IBookingRepository {
         requestId: generateRequestId("BK"),
       };
     }
-    return buildSuccess(found, { propertyId });
+    if (found.orgId !== caller.orgId || found.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "You do not have permission to access this booking record.",
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
+    return buildSuccess(found, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async listPropertyInquiries(
     propertyId: string,
   ): Promise<ApiResponse<OwnerPublicInquiryDto[]>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId,
+      requiredPermission: "booking.create",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: "The selected property could not be found.",
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("BK"),
       };
     }
 
+    const { caller, property } = access.data;
     const list = runtimePublicInquiries
-      .filter((i) => i.propertyId === property.id)
+      .filter((i) => i.orgId === caller.orgId && i.propertyId === property.id)
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
 
-    return buildSuccess(list, { propertyId: property.id });
+    return buildSuccess(list, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async createOwnerBooking(
     input: CreateOwnerBookingInput,
   ): Promise<ApiResponse<OwnerBookingDto>> {
     hydrateRuntimeStore();
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "booking.create",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
 
+    const { caller, property } = access.data;
     if (input.idempotencyKey) {
-      const replay = processedBookingMutations.get(input.idempotencyKey);
+      const replay = bookingMutationIdempotency.get(
+        caller,
+        "createOwnerBooking",
+        property.id,
+        input.idempotencyKey,
+      );
       if (replay) {
         return buildSuccess(replay, {
           propertyId: replay.propertyId,
+          orgId: caller.orgId,
           idempotentReplay: true,
         });
       }
     }
+
+    await new Promise((resolve) => setTimeout(resolve, 200));
 
     if (input.simulateFailure) {
       return {
@@ -476,24 +561,13 @@ export class MockBookingRepository implements IBookingRepository {
       };
     }
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: "Selected property could not be found.",
-        }),
-        requestId: generateRequestId("BK"),
-      };
-    }
-
     // Validate linked inquiry conversion if provided
     let linkedInquiry: OwnerPublicInquiryDto | undefined;
     if (input.sourceInquiryId) {
-      linkedInquiry = runtimePublicInquiries.find(
-        (i) => i.id === input.sourceInquiryId && i.propertyId === property.id,
+      const matchedInquiry = runtimePublicInquiries.find(
+        (i) => i.id === input.sourceInquiryId,
       );
-      if (!linkedInquiry) {
+      if (!matchedInquiry) {
         return {
           success: false,
           error: createApiErrorDetail(404, {
@@ -502,6 +576,16 @@ export class MockBookingRepository implements IBookingRepository {
           requestId: generateRequestId("BK"),
         };
       }
+      if (matchedInquiry.orgId !== caller.orgId || matchedInquiry.propertyId !== property.id) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "The referenced inquiry does not belong to the active property or organization.",
+          }),
+          requestId: generateRequestId("BK"),
+        };
+      }
+      linkedInquiry = matchedInquiry;
       if (
         linkedInquiry.conversionStatus === "CONVERTED" ||
         linkedInquiry.convertedBookingId
@@ -572,6 +656,7 @@ export class MockBookingRepository implements IBookingRepository {
 
     // Revalidate allocation strictly at service/repository boundary
     const allocationCheck = validateAndCheckRoomBedAllocation({
+      orgId: caller.orgId,
       propertyId: property.id,
       occupancyMode: roomCategory.occupancyMode,
       assignedRoomId: input.assignedRoomId?.trim() || undefined,
@@ -601,7 +686,7 @@ export class MockBookingRepository implements IBookingRepository {
       {
         id: `act_${Date.now().toString(36)}_1`,
         timestampIso: nowIso,
-        actorLabel: "Vikram Chatterjee (Owner)",
+        actorLabel: caller.actorLabel,
         action: linkedInquiry
           ? `Booking created from inquiry ${linkedInquiry.inquiryReferenceId}`
           : "Booking created",
@@ -617,7 +702,7 @@ export class MockBookingRepository implements IBookingRepository {
       activityLog.push({
         id: `act_${Date.now().toString(36)}_2`,
         timestampIso: nowIso,
-        actorLabel: "Vikram Chatterjee (Owner)",
+        actorLabel: caller.actorLabel,
         action: "Booking confirmed",
         fromStatus: "PENDING",
         toStatus: "CONFIRMED",
@@ -628,7 +713,7 @@ export class MockBookingRepository implements IBookingRepository {
     const newBooking: OwnerBookingDto = {
       id: bookingId,
       bookingReference,
-      orgId: property.orgId,
+      orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -666,53 +751,113 @@ export class MockBookingRepository implements IBookingRepository {
       isDemoMock: true,
     };
 
-    // Place HELD state on allocated bed(s) if a room/bed was assigned
-    if (allocationCheck.room) {
-      applyBedStateForBooking(newBooking, "HELD");
-      persistRuntimeRooms();
-    }
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeBookings),
+          snapshotArrayStore(runtimePublicInquiries),
+        ],
+        () => {
+          if (allocationCheck.room) {
+            applyBedStateForBooking(newBooking, "HELD");
+            persistRuntimeRooms();
+          }
 
-    runtimeBookings.unshift(newBooking);
-    persistRuntimeBookings();
+          runtimeBookings.unshift(newBooking);
+          persistRuntimeBookings();
 
-    if (linkedInquiry) {
-      linkedInquiry.conversionStatus = "CONVERTED";
-      linkedInquiry.convertedBookingId = newBooking.id;
-      linkedInquiry.convertedBookingReference = newBooking.bookingReference;
-      persistRuntimeInquiries();
+          if (linkedInquiry) {
+            linkedInquiry.conversionStatus = "CONVERTED";
+            linkedInquiry.convertedBookingId = newBooking.id;
+            linkedInquiry.convertedBookingReference = newBooking.bookingReference;
+            persistRuntimeInquiries();
+          }
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save booking due to a persistence failure. Room holds and inquiry conversion were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("BK"),
+      };
     }
 
     if (input.idempotencyKey) {
-      processedBookingMutations.set(input.idempotencyKey, cloneData(newBooking));
+      bookingMutationIdempotency.set(
+        caller,
+        "createOwnerBooking",
+        property.id,
+        input.idempotencyKey,
+        cloneData(newBooking),
+      );
     }
 
-    return buildSuccess(newBooking, { propertyId: property.id });
+    return buildSuccess(newBooking, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async transitionBookingStatus(
     input: TransitionBookingStatusInput,
   ): Promise<ApiResponse<OwnerBookingDto>> {
     hydrateRuntimeStore();
-    await new Promise((resolve) => setTimeout(resolve, 180));
+    const requiredPermission =
+      input.targetStatus === "CHECKED_IN" || input.targetStatus === "CHECKED_OUT"
+        ? "stay.checkin"
+        : "booking.create";
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission,
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
 
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:${input.bookingId}:${input.targetStatus}`;
     if (input.idempotencyKey) {
-      const replay = processedBookingMutations.get(input.idempotencyKey);
+      const replay = bookingMutationIdempotency.get(
+        caller,
+        "transitionBookingStatus",
+        scopeKey,
+        input.idempotencyKey,
+      );
       if (replay) {
         return buildSuccess(replay, {
           propertyId: replay.propertyId,
+          orgId: caller.orgId,
           idempotentReplay: true,
         });
       }
     }
 
-    const booking = runtimeBookings.find(
-      (b) => b.id === input.bookingId && b.propertyId === input.propertyId,
-    );
+    await new Promise((resolve) => setTimeout(resolve, 180));
+
+    const booking = runtimeBookings.find((b) => b.id === input.bookingId);
     if (!booking) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Booking could not be found in this property.",
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
+    if (booking.orgId !== caller.orgId || booking.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "You do not have permission to update this booking.",
         }),
         requestId: generateRequestId("BK"),
       };
@@ -743,7 +888,22 @@ export class MockBookingRepository implements IBookingRepository {
     const candidateRoomId = input.assignedRoomId?.trim() || booking.assignedRoomId;
     const candidateBedId = input.assignedBedId?.trim() || booking.assignedBedId;
 
-    // Check-In validation & live allocation transition
+    // Check-In / Confirmation allocation validation BEFORE mutating stores
+    let verifiedCheckInAllocation:
+      | {
+          room?: RoomCatalogItemDto;
+          bed?: RoomCatalogItemDto["beds"][number];
+          bedLabel?: string;
+        }
+      | undefined;
+    let verifiedConfirmAllocation:
+      | {
+          room?: RoomCatalogItemDto;
+          bed?: RoomCatalogItemDto["beds"][number];
+          bedLabel?: string;
+        }
+      | undefined;
+
     if (input.targetStatus === "CHECKED_IN") {
       if (!candidateRoomId || (booking.occupancyMode === "PER_BED" && !candidateBedId)) {
         return {
@@ -760,6 +920,7 @@ export class MockBookingRepository implements IBookingRepository {
       }
 
       const checkResult = validateAndCheckRoomBedAllocation({
+        orgId: caller.orgId,
         propertyId: booking.propertyId,
         occupancyMode: booking.occupancyMode,
         assignedRoomId: candidateRoomId,
@@ -780,29 +941,14 @@ export class MockBookingRepository implements IBookingRepository {
           requestId: generateRequestId("BK"),
         };
       }
-
-      // If switching to a different room/bed on check-in, release any prior held bed
-      if (
-        booking.assignedRoomId &&
-        (booking.assignedRoomId !== candidateRoomId ||
-          booking.assignedBedId !== candidateBedId)
-      ) {
-        applyBedStateForBooking(booking, "AVAILABLE");
-      }
-
-      booking.assignedRoomId = checkResult.room?.id;
-      booking.assignedRoomNo = checkResult.room?.roomNo;
-      booking.assignedBedId = checkResult.bed?.id;
-      booking.assignedBedLabel = checkResult.bedLabel;
-      booking.assignedBedCode = checkResult.bed?.bedCode;
-
-      applyBedStateForBooking(booking, "OCCUPIED");
+      verifiedCheckInAllocation = checkResult;
     } else if (
       input.targetStatus === "CONFIRMED" &&
       candidateRoomId &&
       candidateRoomId !== booking.assignedRoomId
     ) {
       const checkResult = validateAndCheckRoomBedAllocation({
+        orgId: caller.orgId,
         propertyId: booking.propertyId,
         occupancyMode: booking.occupancyMode,
         assignedRoomId: candidateRoomId,
@@ -823,28 +969,10 @@ export class MockBookingRepository implements IBookingRepository {
           requestId: generateRequestId("BK"),
         };
       }
-
-      if (booking.assignedRoomId) {
-        applyBedStateForBooking(booking, "AVAILABLE");
-      }
-      booking.assignedRoomId = checkResult.room?.id;
-      booking.assignedRoomNo = checkResult.room?.roomNo;
-      booking.assignedBedId = checkResult.bed?.id;
-      booking.assignedBedLabel = checkResult.bedLabel;
-      booking.assignedBedCode = checkResult.bed?.bedCode;
-      applyBedStateForBooking(booking, "HELD");
-    } else if (
-      input.targetStatus === "CHECKED_OUT" ||
-      input.targetStatus === "CANCELLED" ||
-      input.targetStatus === "REJECTED"
-    ) {
-      applyBedStateForBooking(booking, "AVAILABLE");
+      verifiedConfirmAllocation = checkResult;
     }
 
     const nowIso = new Date().toISOString();
-    booking.bookingStatus = input.targetStatus;
-    booking.updatedAtIso = nowIso;
-
     const actionLabels: Record<OwnerBookingStatus, string> = {
       INQUIRY: "Inquiry logged",
       PENDING: "Moved to pending review",
@@ -855,92 +983,172 @@ export class MockBookingRepository implements IBookingRepository {
       REJECTED: "Booking rejected",
     };
 
-    booking.activityLog.push({
-      id: `act_${Date.now().toString(36)}_${booking.activityLog.length + 1}`,
-      timestampIso: nowIso,
-      actorLabel: "Vikram Chatterjee (Owner)",
-      action: actionLabels[input.targetStatus],
-      fromStatus: currentStatus,
-      toStatus: input.targetStatus,
-      note: input.note?.trim() || undefined,
-    });
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeBookings),
+          snapshotArrayStore(runtimeRooms),
+          snapshotArrayStore(runtimeResidents),
+        ],
+        () => {
+          const liveBooking = runtimeBookings.find(
+            (b) =>
+              b.id === booking.id &&
+              b.orgId === caller.orgId &&
+              b.propertyId === property.id,
+          )!;
 
+          if (input.targetStatus === "CHECKED_IN" && verifiedCheckInAllocation) {
+            if (
+              liveBooking.assignedRoomId &&
+              (liveBooking.assignedRoomId !== candidateRoomId ||
+                liveBooking.assignedBedId !== candidateBedId)
+            ) {
+              applyBedStateForBooking(liveBooking, "AVAILABLE");
+            }
+
+            liveBooking.assignedRoomId = verifiedCheckInAllocation.room?.id;
+            liveBooking.assignedRoomNo = verifiedCheckInAllocation.room?.roomNo;
+            liveBooking.assignedBedId = verifiedCheckInAllocation.bed?.id;
+            liveBooking.assignedBedLabel = verifiedCheckInAllocation.bedLabel;
+            liveBooking.assignedBedCode = verifiedCheckInAllocation.bed?.bedCode;
+            applyBedStateForBooking(liveBooking, "OCCUPIED");
+          } else if (
+            input.targetStatus === "CONFIRMED" &&
+            verifiedConfirmAllocation
+          ) {
+            if (liveBooking.assignedRoomId) {
+              applyBedStateForBooking(liveBooking, "AVAILABLE");
+            }
+            liveBooking.assignedRoomId = verifiedConfirmAllocation.room?.id;
+            liveBooking.assignedRoomNo = verifiedConfirmAllocation.room?.roomNo;
+            liveBooking.assignedBedId = verifiedConfirmAllocation.bed?.id;
+            liveBooking.assignedBedLabel = verifiedConfirmAllocation.bedLabel;
+            liveBooking.assignedBedCode = verifiedConfirmAllocation.bed?.bedCode;
+            applyBedStateForBooking(liveBooking, "HELD");
+          } else if (
+            input.targetStatus === "CHECKED_OUT" ||
+            input.targetStatus === "CANCELLED" ||
+            input.targetStatus === "REJECTED"
+          ) {
+            applyBedStateForBooking(liveBooking, "AVAILABLE");
+          }
+
+          liveBooking.bookingStatus = input.targetStatus;
+          liveBooking.updatedAtIso = nowIso;
+          liveBooking.activityLog.push({
+            id: `act_${Date.now().toString(36)}_${liveBooking.activityLog.length + 1}`,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            action: actionLabels[input.targetStatus],
+            fromStatus: currentStatus,
+            toStatus: input.targetStatus,
+            note: input.note?.trim() || undefined,
+          });
+
+          const linkedResident = runtimeResidents.find(
+            (res) =>
+              res.sourceBookingId === liveBooking.id &&
+              res.propertyId === liveBooking.propertyId &&
+              res.orgId === caller.orgId,
+          );
+          if (linkedResident) {
+            if (
+              input.targetStatus === "CHECKED_IN" &&
+              linkedResident.residentStatus === "RESERVED"
+            ) {
+              const previousResidentStatus = linkedResident.residentStatus;
+              linkedResident.residentStatus = "ACTIVE";
+              linkedResident.assignedRoomId = liveBooking.assignedRoomId;
+              linkedResident.assignedRoomNo = liveBooking.assignedRoomNo;
+              linkedResident.assignedBedId = liveBooking.assignedBedId;
+              linkedResident.assignedBedLabel = liveBooking.assignedBedLabel;
+              linkedResident.assignedBedCode = liveBooking.assignedBedCode;
+              linkedResident.updatedAtIso = nowIso;
+              linkedResident.activityLog.push({
+                id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
+                timestampIso: nowIso,
+                actorLabel: caller.actorLabel,
+                action: "Stay activated via booking check-in",
+                fromStatus: previousResidentStatus,
+                toStatus: "ACTIVE",
+                note:
+                  input.note?.trim() ||
+                  `Synchronized with booking ${liveBooking.bookingReference}.`,
+              });
+              persistRuntimeResidents();
+            } else if (
+              input.targetStatus === "CHECKED_OUT" &&
+              (linkedResident.residentStatus === "ACTIVE" ||
+                linkedResident.residentStatus === "NOTICE_PERIOD" ||
+                linkedResident.residentStatus === "RESERVED")
+            ) {
+              const previousResidentStatus = linkedResident.residentStatus;
+              linkedResident.residentStatus = "MOVED_OUT";
+              linkedResident.actualMoveOutDate = getTodayIsoDate();
+              linkedResident.updatedAtIso = nowIso;
+              linkedResident.activityLog.push({
+                id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
+                timestampIso: nowIso,
+                actorLabel: caller.actorLabel,
+                action: "Move-out completed via booking check-out",
+                fromStatus: previousResidentStatus,
+                toStatus: "MOVED_OUT",
+                note:
+                  input.note?.trim() ||
+                  `Stay closed cleanly and bed released via booking ${liveBooking.bookingReference}.`,
+              });
+              persistRuntimeResidents();
+            } else if (
+              (input.targetStatus === "CANCELLED" ||
+                input.targetStatus === "REJECTED") &&
+              linkedResident.residentStatus === "RESERVED"
+            ) {
+              linkedResident.residentStatus = "CANCELLED";
+              linkedResident.updatedAtIso = nowIso;
+              linkedResident.activityLog.push({
+                id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
+                timestampIso: nowIso,
+                actorLabel: caller.actorLabel,
+                action: "Cancelled alongside linked booking",
+                fromStatus: "RESERVED",
+                toStatus: "CANCELLED",
+                note:
+                  input.note?.trim() ||
+                  `Linked booking ${liveBooking.bookingReference} became ${input.targetStatus}.`,
+              });
+              persistRuntimeResidents();
+            }
+          }
+
+          persistRuntimeBookings();
+          persistRuntimeRooms();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to transition booking status due to a persistence failure. All room, booking, and resident changes were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("BK"),
+      };
+    }
+
+    const updatedBooking = runtimeBookings.find((b) => b.id === booking.id)!;
     if (input.idempotencyKey) {
-      processedBookingMutations.set(input.idempotencyKey, cloneData(booking));
+      bookingMutationIdempotency.set(
+        caller,
+        "transitionBookingStatus",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(updatedBooking),
+      );
     }
-
-    // Synchronize any booking-linked resident lifecycle status
-    const linkedResident = runtimeResidents.find(
-      (res) => res.sourceBookingId === booking.id && res.propertyId === booking.propertyId,
-    );
-    if (linkedResident) {
-      if (
-        input.targetStatus === "CHECKED_IN" &&
-        linkedResident.residentStatus === "RESERVED"
-      ) {
-        const previousResidentStatus = linkedResident.residentStatus;
-        linkedResident.residentStatus = "ACTIVE";
-        linkedResident.assignedRoomId = booking.assignedRoomId;
-        linkedResident.assignedRoomNo = booking.assignedRoomNo;
-        linkedResident.assignedBedId = booking.assignedBedId;
-        linkedResident.assignedBedLabel = booking.assignedBedLabel;
-        linkedResident.assignedBedCode = booking.assignedBedCode;
-        linkedResident.updatedAtIso = nowIso;
-        linkedResident.activityLog.push({
-          id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
-          timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
-          action: "Stay activated via booking check-in",
-          fromStatus: previousResidentStatus,
-          toStatus: "ACTIVE",
-          note: input.note?.trim() || `Synchronized with booking ${booking.bookingReference}.`,
-        });
-        persistRuntimeResidents();
-      } else if (
-        input.targetStatus === "CHECKED_OUT" &&
-        (linkedResident.residentStatus === "ACTIVE" ||
-          linkedResident.residentStatus === "NOTICE_PERIOD" ||
-          linkedResident.residentStatus === "RESERVED")
-      ) {
-        const previousResidentStatus = linkedResident.residentStatus;
-        linkedResident.residentStatus = "MOVED_OUT";
-        linkedResident.actualMoveOutDate = getTodayIsoDate();
-        linkedResident.updatedAtIso = nowIso;
-        linkedResident.activityLog.push({
-          id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
-          timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
-          action: "Move-out completed via booking check-out",
-          fromStatus: previousResidentStatus,
-          toStatus: "MOVED_OUT",
-          note:
-            input.note?.trim() ||
-            `Stay closed cleanly and bed released via booking ${booking.bookingReference}.`,
-        });
-        persistRuntimeResidents();
-      } else if (
-        (input.targetStatus === "CANCELLED" || input.targetStatus === "REJECTED") &&
-        linkedResident.residentStatus === "RESERVED"
-      ) {
-        linkedResident.residentStatus = "CANCELLED";
-        linkedResident.updatedAtIso = nowIso;
-        linkedResident.activityLog.push({
-          id: `res_act_${Date.now().toString(36)}_${linkedResident.activityLog.length + 1}`,
-          timestampIso: nowIso,
-          actorLabel: "Vikram Chatterjee (Owner)",
-          action: "Cancelled alongside linked booking",
-          fromStatus: "RESERVED",
-          toStatus: "CANCELLED",
-          note:
-            input.note?.trim() ||
-            `Linked booking ${booking.bookingReference} became ${input.targetStatus}.`,
-        });
-        persistRuntimeResidents();
-      }
-    }
-
-    persistRuntimeBookings();
-    persistRuntimeRooms();
-    return buildSuccess(booking, { propertyId: booking.propertyId });
+    return buildSuccess(updatedBooking, {
+      propertyId: updatedBooking.propertyId,
+      orgId: caller.orgId,
+    });
   }
 }

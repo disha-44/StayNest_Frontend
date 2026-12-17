@@ -5,17 +5,22 @@ import {
   getTodayIsoDate,
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   hydrateRuntimeStore,
   persistRuntimeBookings,
   persistRuntimeFinance,
   runtimeBookings,
   runtimeExpenses,
-  runtimeMasters,
   runtimePayments,
   runtimeResidents,
 } from "@/mock/repositories/booking-inventory-store";
+import {
+  executeWithStoreRollback,
+  listOrgScopedMasters,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import { requireOwnerOrStaffAccess } from "@/mock/repositories/tenant-context";
 import type { IFinanceRepository } from "@/mock/repositories/interfaces";
 import type { ApiResponse } from "@/types/api";
 import type {
@@ -35,8 +40,8 @@ import type {
   SaveOwnerExpenseInput,
 } from "@/types/entities";
 
-const processedPaymentMutations = new Map<string, OwnerPaymentRecordDto>();
-const processedExpenseMutations = new Map<string, OwnerExpenseRecordDto>();
+const paymentMutationIdempotency = new TenantIdempotencyCache<OwnerPaymentRecordDto>();
+const expenseMutationIdempotency = new TenantIdempotencyCache<OwnerExpenseRecordDto>();
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -56,15 +61,6 @@ function buildSuccess<T>(
     },
     requestId: generateRequestId("FIN"),
   };
-}
-
-function getMastersByGroup(
-  group: string,
-  orgId = "org_sunrise_01",
-): DynamicMasterOptionDto[] {
-  return runtimeMasters.filter((m) => m.orgId === orgId && m.group === group && m.isActive).sort(
-    (a, b) => a.sortOrder - b.sortOrder,
-  );
 }
 
 function generatePaymentRef(): string {
@@ -174,17 +170,23 @@ export class MockFinanceRepository implements IFinanceRepository {
   ): Promise<ApiResponse<OwnerFinanceResultDto>> {
     hydrateRuntimeStore();
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const access = requireOwnerOrStaffAccess({
+      propertyId: params.propertyId,
+      requiredPermission: "invoice.issue",
+    });
+    if (!access.ok || !access.data.property) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: `Property "${params.propertyId}" was not found.`,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
         }),
         requestId: generateRequestId("FIN"),
       };
     }
 
+    const { caller, property } = access.data;
     const todayIso = getTodayIsoDate();
     const period = resolveReportingPeriodRange(
       params.period ?? "THIS_MONTH",
@@ -194,10 +196,10 @@ export class MockFinanceRepository implements IFinanceRepository {
     );
 
     const propertyPayments = runtimePayments.filter(
-      (p) => p.propertyId === property.id,
+      (p) => p.orgId === caller.orgId && p.propertyId === property.id,
     );
     const propertyExpenses = runtimeExpenses.filter(
-      (e) => e.propertyId === property.id,
+      (e) => e.orgId === caller.orgId && e.propertyId === property.id,
     );
 
     // Period-scoped financials (only RECORDED payments as income, only PAID expenses as paid expenses)
@@ -235,6 +237,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     // Booking-level Rent Collection & Outstanding Dues (no double counting, excludes Cancelled/Rejected/Refunded)
     const collectibleBookings = runtimeBookings.filter(
       (b) =>
+        b.orgId === caller.orgId &&
         b.propertyId === property.id &&
         b.bookingStatus !== "CANCELLED" &&
         b.bookingStatus !== "REJECTED" &&
@@ -496,9 +499,9 @@ export class MockFinanceRepository implements IFinanceRepository {
         monthlySeries,
         incomeByCategory,
         expensesByCategory,
-        paymentCategories: getMastersByGroup("PAYMENT_CATEGORY"),
-        paymentModes: getMastersByGroup("PAYMENT_MODE"),
-        expenseCategories: getMastersByGroup("EXPENSE_CATEGORY"),
+        paymentCategories: listOrgScopedMasters(caller.orgId, "PAYMENT_CATEGORY", true),
+        paymentModes: listOrgScopedMasters(caller.orgId, "PAYMENT_MODE", true),
+        expenseCategories: listOrgScopedMasters(caller.orgId, "EXPENSE_CATEGORY", true),
         paymentPagination: {
           page: payPage,
           pageSize,
@@ -516,7 +519,7 @@ export class MockFinanceRepository implements IFinanceRepository {
           hasPrevPage: expPage > 1,
         },
       },
-      { propertyId: property.id },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -525,14 +528,37 @@ export class MockFinanceRepository implements IFinanceRepository {
   ): Promise<ApiResponse<OwnerPaymentRecordDto>> {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedPaymentMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedPaymentMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "payment.record",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("FIN"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    if (input.idempotencyKey) {
+      const replay = paymentMutationIdempotency.get(
+        caller,
+        "recordOwnerPayment",
+        property.id,
+        input.idempotencyKey,
       );
+      if (replay) {
+        return buildSuccess(replay, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -547,18 +573,13 @@ export class MockFinanceRepository implements IFinanceRepository {
     }
 
     const fieldErrors: Record<string, string[]> = {};
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      fieldErrors.propertyId = ["Assigned property does not exist."];
-    }
-
-    const payCats = getMastersByGroup("PAYMENT_CATEGORY");
+    const payCats = listOrgScopedMasters(caller.orgId, "PAYMENT_CATEGORY", true);
     const matchedCat = payCats.find((c) => c.code === input.categoryCode);
     if (!matchedCat) {
       fieldErrors.categoryCode = ["Select a valid payment category."];
     }
 
-    const payModes = getMastersByGroup("PAYMENT_MODE");
+    const payModes = listOrgScopedMasters(caller.orgId, "PAYMENT_MODE", true);
     const matchedMode = payModes.find((m) => m.code === input.paymentModeCode);
     if (!matchedMode) {
       fieldErrors.paymentModeCode = ["Select an active payment mode."];
@@ -579,16 +600,13 @@ export class MockFinanceRepository implements IFinanceRepository {
 
     if (
       Object.keys(fieldErrors).length > 0 ||
-      !property ||
       !matchedCat ||
       !matchedMode
     ) {
       return {
         success: false,
         error: createApiErrorDetail(400, {
-          message: !property
-            ? `Property "${input.propertyId}" was not found.`
-            : "Please review the highlighted payment fields.",
+          message: "Please review the highlighted payment fields.",
           fieldErrors,
         }),
         requestId: generateRequestId("FIN"),
@@ -600,17 +618,35 @@ export class MockFinanceRepository implements IFinanceRepository {
     let linkedResidentId: string | undefined;
 
     if (input.bookingId?.trim()) {
-      linkedBooking = runtimeBookings.find((b) => b.id === input.bookingId);
-      if (!linkedBooking || linkedBooking.propertyId !== property.id) {
+      const candidateBooking = runtimeBookings.find((b) => b.id === input.bookingId);
+      if (!candidateBooking) {
         return {
           success: false,
           error: createApiErrorDetail(404, {
-            message:
-              "Selected booking does not belong to the active property.",
+            message: "Selected booking could not be found.",
           }),
           requestId: generateRequestId("FIN"),
         };
       }
+      if (candidateBooking.orgId !== caller.orgId) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "You do not have permission to record payments for this booking.",
+          }),
+          requestId: generateRequestId("FIN"),
+        };
+      }
+      if (candidateBooking.propertyId !== property.id) {
+        return {
+          success: false,
+          error: createApiErrorDetail(404, {
+            message: "Selected booking does not belong to the active property.",
+          }),
+          requestId: generateRequestId("FIN"),
+        };
+      }
+      linkedBooking = candidateBooking;
 
       if (
         linkedBooking.bookingStatus === "CANCELLED" ||
@@ -629,6 +665,7 @@ export class MockFinanceRepository implements IFinanceRepository {
       const existingPaid = runtimePayments
         .filter(
           (p) =>
+            p.orgId === caller.orgId &&
             p.bookingId === linkedBooking!.id &&
             p.propertyId === property.id &&
             p.recordedStatus === "RECORDED",
@@ -657,6 +694,7 @@ export class MockFinanceRepository implements IFinanceRepository {
 
       const matchedResident = runtimeResidents.find(
         (r) =>
+          r.orgId === caller.orgId &&
           r.sourceBookingId === linkedBooking!.id &&
           r.propertyId === property.id,
       );
@@ -667,7 +705,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     const createdPayment: OwnerPaymentRecordDto = {
       id: `pay_${Date.now().toString(36)}_${runtimePayments.length + 1}`,
       paymentReference: generatePaymentRef(),
-      orgId: property.orgId,
+      orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -683,62 +721,95 @@ export class MockFinanceRepository implements IFinanceRepository {
       paymentModeLabel: matchedMode.label,
       externalReference: input.externalReference?.trim() || undefined,
       notes: input.notes?.trim() || undefined,
-      recordedBy: "Vikram Chatterjee (Owner)",
+      recordedBy: caller.actorLabel,
       recordedStatus: "RECORDED",
       createdAtIso: nowIso,
       isDemoMock: true,
     };
 
-    runtimePayments.unshift(createdPayment);
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimePayments),
+          snapshotArrayStore(runtimeBookings),
+        ],
+        () => {
+          runtimePayments.unshift(createdPayment);
 
-    // Synchronize booking paymentStatus strictly (never mutating bookingStatus or resident status)
-    if (linkedBooking) {
-      const updatedPaidTotal = runtimePayments
-        .filter(
-          (p) =>
-            p.bookingId === linkedBooking!.id &&
-            p.propertyId === property.id &&
-            p.recordedStatus === "RECORDED",
-        )
-        .reduce((sum, p) => sum + p.amount, 0);
+          // Synchronize booking paymentStatus strictly (never mutating bookingStatus or resident status)
+          if (linkedBooking) {
+            const liveBooking = runtimeBookings.find(
+              (b) =>
+                b.id === linkedBooking!.id &&
+                b.orgId === caller.orgId &&
+                b.propertyId === property.id,
+            )!;
+            const updatedPaidTotal = runtimePayments
+              .filter(
+                (p) =>
+                  p.orgId === caller.orgId &&
+                  p.bookingId === liveBooking.id &&
+                  p.propertyId === property.id &&
+                  p.recordedStatus === "RECORDED",
+              )
+              .reduce((sum, p) => sum + p.amount, 0);
 
-      linkedBooking.paymentStatus =
-        updatedPaidTotal >= linkedBooking.pricing.totalPayable
-          ? "PAID"
-          : updatedPaidTotal > 0
-            ? "PART_PAID"
-            : "UNPAID";
+            liveBooking.paymentStatus =
+              updatedPaidTotal >= liveBooking.pricing.totalPayable
+                ? "PAID"
+                : updatedPaidTotal > 0
+                  ? "PART_PAID"
+                  : "UNPAID";
 
-      if (linkedBooking.paymentStatus === "PAID") {
-        linkedBooking.invoiceStatus = "PAID";
-      } else if (
-        linkedBooking.paymentStatus === "PART_PAID" &&
-        (linkedBooking.invoiceStatus === "NOT_ISSUED" ||
-          linkedBooking.invoiceStatus === "DRAFT")
-      ) {
-        linkedBooking.invoiceStatus = "DUE";
-      }
+            if (liveBooking.paymentStatus === "PAID") {
+              liveBooking.invoiceStatus = "PAID";
+            } else if (
+              liveBooking.paymentStatus === "PART_PAID" &&
+              (liveBooking.invoiceStatus === "NOT_ISSUED" ||
+                liveBooking.invoiceStatus === "DRAFT")
+            ) {
+              liveBooking.invoiceStatus = "DUE";
+            }
 
-      linkedBooking.updatedAtIso = nowIso;
-      linkedBooking.activityLog.push({
-        id: `act_pay_${Date.now().toString(36)}_${linkedBooking.activityLog.length + 1}`,
-        timestampIso: nowIso,
-        actorLabel: "Vikram Chatterjee (Owner)",
-        action: `Recorded payment ${createdPayment.paymentReference} (₹${amount.toLocaleString("en-IN")})`,
-        note: `Booking payment status synced to ${linkedBooking.paymentStatus}.`,
-      });
-      persistRuntimeBookings();
+            liveBooking.updatedAtIso = nowIso;
+            liveBooking.activityLog.push({
+              id: `act_pay_${Date.now().toString(36)}_${liveBooking.activityLog.length + 1}`,
+              timestampIso: nowIso,
+              actorLabel: caller.actorLabel,
+              action: `Recorded payment ${createdPayment.paymentReference} (₹${amount.toLocaleString("en-IN")})`,
+              note: `Booking payment status synced to ${liveBooking.paymentStatus}.`,
+            });
+            persistRuntimeBookings();
+          }
+
+          persistRuntimeFinance();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save payment due to a persistence failure. Payment ledger and booking balance updates were rolled back cleanly.",
+        }),
+        requestId: generateRequestId("FIN"),
+      };
     }
 
     if (input.idempotencyKey) {
-      processedPaymentMutations.set(
+      paymentMutationIdempotency.set(
+        caller,
+        "recordOwnerPayment",
+        property.id,
         input.idempotencyKey,
         cloneData(createdPayment),
       );
     }
-    persistRuntimeFinance();
 
-    return buildSuccess(createdPayment, { propertyId: property.id });
+    return buildSuccess(createdPayment, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async saveOwnerExpense(
@@ -746,14 +817,38 @@ export class MockFinanceRepository implements IFinanceRepository {
   ): Promise<ApiResponse<OwnerExpenseRecordDto>> {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedExpenseMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedExpenseMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
+    const access = requireOwnerOrStaffAccess({
+      propertyId: input.propertyId,
+      requiredPermission: "invoice.issue",
+    });
+    if (!access.ok || !access.data.property) {
+      return {
+        success: false,
+        error: createApiErrorDetail(access.ok ? 403 : access.status, {
+          message: access.ok
+            ? "Unable to verify authorized property context."
+            : access.message,
+        }),
+        requestId: generateRequestId("FIN"),
+      };
+    }
+
+    const { caller, property } = access.data;
+    const scopeKey = `${property.id}:${input.id ?? "create"}`;
+    if (input.idempotencyKey) {
+      const replay = expenseMutationIdempotency.get(
+        caller,
+        "saveOwnerExpense",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (replay) {
+        return buildSuccess(replay, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -768,12 +863,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     }
 
     const fieldErrors: Record<string, string[]> = {};
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      fieldErrors.propertyId = ["Assigned property does not exist."];
-    }
-
-    const expCats = getMastersByGroup("EXPENSE_CATEGORY");
+    const expCats = listOrgScopedMasters(caller.orgId, "EXPENSE_CATEGORY", true);
     const matchedCat = expCats.find((c) => c.code === input.categoryCode);
     if (!matchedCat) {
       fieldErrors.categoryCode = ["Select a valid expense category."];
@@ -794,7 +884,7 @@ export class MockFinanceRepository implements IFinanceRepository {
       fieldErrors.expenseDate = ["Enter a valid calendar date (YYYY-MM-DD)."];
     }
 
-    const payModes = getMastersByGroup("PAYMENT_MODE");
+    const payModes = listOrgScopedMasters(caller.orgId, "PAYMENT_MODE", true);
     let matchedMode: DynamicMasterOptionDto | undefined;
     if (input.expenseStatus === "PAID") {
       matchedMode = payModes.find((m) => m.code === input.paymentModeCode);
@@ -810,13 +900,11 @@ export class MockFinanceRepository implements IFinanceRepository {
       }
     }
 
-    if (Object.keys(fieldErrors).length > 0 || !property || !matchedCat) {
+    if (Object.keys(fieldErrors).length > 0 || !matchedCat) {
       return {
         success: false,
         error: createApiErrorDetail(400, {
-          message: !property
-            ? `Property "${input.propertyId}" was not found.`
-            : "Please resolve the highlighted expense fields.",
+          message: "Please resolve the highlighted expense fields.",
           fieldErrors,
         }),
         requestId: generateRequestId("FIN"),
@@ -827,10 +915,26 @@ export class MockFinanceRepository implements IFinanceRepository {
     const nowIso = new Date().toISOString();
 
     if (input.id) {
-      const existing = runtimeExpenses.find(
-        (e) => e.id === input.id && e.propertyId === property.id,
-      );
+      const existing = runtimeExpenses.find((e) => e.id === input.id);
       if (!existing) {
+        return {
+          success: false,
+          error: createApiErrorDetail(404, {
+            message: `Expense "${input.id}" was not found for this property.`,
+          }),
+          requestId: generateRequestId("FIN"),
+        };
+      }
+      if (existing.orgId !== caller.orgId) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: "You do not have permission to modify this expense record.",
+          }),
+          requestId: generateRequestId("FIN"),
+        };
+      }
+      if (existing.propertyId !== property.id) {
         return {
           success: false,
           error: createApiErrorDetail(404, {
@@ -856,35 +960,68 @@ export class MockFinanceRepository implements IFinanceRepository {
             requestId: generateRequestId("FIN"),
           };
         }
-      } else {
-        existing.amount = roundedAmount;
-        existing.expenseDate = input.expenseDate.trim();
-        existing.expenseStatus = input.expenseStatus;
-        existing.paymentModeCode = matchedMode?.code as
-          | OwnerPaymentModeCode
-          | undefined;
-        existing.paymentModeLabel = matchedMode?.label;
       }
 
-      existing.categoryCode = matchedCat.code;
-      existing.categoryLabel = matchedCat.label;
-      existing.description = description;
-      existing.supplierOrPayee = input.supplierOrPayee?.trim() || undefined;
-      existing.referenceNo = input.referenceNo?.trim() || undefined;
-      existing.notes = input.notes?.trim() || undefined;
-      existing.updatedAtIso = nowIso;
+      let savedUpdated: OwnerExpenseRecordDto | undefined;
+      try {
+        executeWithStoreRollback([snapshotArrayStore(runtimeExpenses)], () => {
+          const liveExisting = runtimeExpenses.find(
+            (e) =>
+              e.id === existing.id &&
+              e.orgId === caller.orgId &&
+              e.propertyId === property.id,
+          )!;
+          if (liveExisting.expenseStatus !== "PAID") {
+            liveExisting.amount = roundedAmount;
+            liveExisting.expenseDate = input.expenseDate.trim();
+            liveExisting.expenseStatus = input.expenseStatus;
+            liveExisting.paymentModeCode = matchedMode?.code as
+              | OwnerPaymentModeCode
+              | undefined;
+            liveExisting.paymentModeLabel = matchedMode?.label;
+          }
 
-      if (input.idempotencyKey) {
-        processedExpenseMutations.set(input.idempotencyKey, cloneData(existing));
+          liveExisting.categoryCode = matchedCat.code;
+          liveExisting.categoryLabel = matchedCat.label;
+          liveExisting.description = description;
+          liveExisting.supplierOrPayee = input.supplierOrPayee?.trim() || undefined;
+          liveExisting.referenceNo = input.referenceNo?.trim() || undefined;
+          liveExisting.notes = input.notes?.trim() || undefined;
+          liveExisting.updatedAtIso = nowIso;
+
+          persistRuntimeFinance();
+          savedUpdated = liveExisting;
+        });
+      } catch {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Unable to update expense due to a persistence failure. No expense changes were committed.",
+          }),
+          requestId: generateRequestId("FIN"),
+        };
       }
-      persistRuntimeFinance();
-      return buildSuccess(existing, { propertyId: property.id });
+
+      if (input.idempotencyKey && savedUpdated) {
+        expenseMutationIdempotency.set(
+          caller,
+          "saveOwnerExpense",
+          scopeKey,
+          input.idempotencyKey,
+          cloneData(savedUpdated),
+        );
+      }
+      return buildSuccess(savedUpdated!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
     }
 
     const created: OwnerExpenseRecordDto = {
       id: `exp_${Date.now().toString(36)}_${runtimeExpenses.length + 1}`,
       expenseReference: generateExpenseRef(),
-      orgId: property.orgId,
+      orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -904,12 +1041,35 @@ export class MockFinanceRepository implements IFinanceRepository {
       isDemoMock: true,
     };
 
-    runtimeExpenses.unshift(created);
-    if (input.idempotencyKey) {
-      processedExpenseMutations.set(input.idempotencyKey, cloneData(created));
+    try {
+      executeWithStoreRollback([snapshotArrayStore(runtimeExpenses)], () => {
+        runtimeExpenses.unshift(created);
+        persistRuntimeFinance();
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to save expense due to a persistence failure. No expense records were committed.",
+        }),
+        requestId: generateRequestId("FIN"),
+      };
     }
-    persistRuntimeFinance();
 
-    return buildSuccess(created, { propertyId: property.id });
+    if (input.idempotencyKey) {
+      expenseMutationIdempotency.set(
+        caller,
+        "saveOwnerExpense",
+        scopeKey,
+        input.idempotencyKey,
+        cloneData(created),
+      );
+    }
+
+    return buildSuccess(created, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 }

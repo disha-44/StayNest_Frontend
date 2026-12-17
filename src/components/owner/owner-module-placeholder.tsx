@@ -31,7 +31,7 @@ import {
 import type {
   DynamicMasterCategorySummaryDto,
   OwnerDashboardSummaryDto,
-  RoomCatalogItemDto,
+  OwnerPhysicalRoomDto,
 } from "@/types/entities";
 
 export function OwnerModulePlaceholder({
@@ -45,7 +45,7 @@ export function OwnerModulePlaceholder({
   const intentParam = searchParams.get("intent");
 
   const [dashboard, setDashboard] = React.useState<OwnerDashboardSummaryDto | null>(null);
-  const [rooms, setRooms] = React.useState<RoomCatalogItemDto[]>([]);
+  const [rooms, setRooms] = React.useState<OwnerPhysicalRoomDto[]>([]);
   const [categories, setCategories] = React.useState<DynamicMasterCategorySummaryDto[]>([]);
   const [loadedPropertyId, setLoadedPropertyId] = React.useState<string>("");
   const [errorMessage, setErrorMessage] = React.useState<string | null>(null);
@@ -62,7 +62,11 @@ export function OwnerModulePlaceholder({
       const [dashRes, roomsRes, catRes] = await Promise.all([
         portalOverviewService.getOwnerDashboard(selectedPropertyId),
         definition.section === "rooms"
-          ? roomCatalogService.listPublicRooms({ propertyId: selectedPropertyId })
+          ? roomCatalogService.listOwnerRooms({
+              propertyId: selectedPropertyId,
+              listingStatus: "PUBLISHED",
+              pageSize: 20,
+            })
           : Promise.resolve(null),
         definition.section === "masters"
           ? masterService.listMasterCategories()
@@ -79,7 +83,7 @@ export function OwnerModulePlaceholder({
 
       setErrorMessage(null);
       setDashboard(dashRes.data);
-      if (roomsRes && roomsRes.success) setRooms(roomsRes.data);
+      if (roomsRes && roomsRes.success) setRooms(roomsRes.data.items);
       if (catRes && catRes.success) setCategories(catRes.data);
       setLoadedPropertyId(selectedPropertyId);
     }
@@ -90,7 +94,7 @@ export function OwnerModulePlaceholder({
     };
   }, [definition.section, selectedPropertyId]);
 
-  const roomColumns: DataTableColumn<RoomCatalogItemDto>[] = [
+  const roomColumns: DataTableColumn<OwnerPhysicalRoomDto>[] = [
     {
       key: "roomNo",
       header: "Room",
@@ -106,7 +110,7 @@ export function OwnerModulePlaceholder({
       header: "Configuration",
       renderCell: (row) => (
         <span>
-          {row.categoryLabel} · {row.coolingLabel}
+          {row.sharingLabel} · {row.coolingLabel}
         </span>
       ),
     },
@@ -115,7 +119,7 @@ export function OwnerModulePlaceholder({
       header: "Beds",
       renderCell: (row) => (
         <span className="staynest-money font-medium">
-          {row.availableBedCount} / {row.beds.length} free
+          {row.bedSummary.availableBeds} / {row.bedSummary.totalBeds} free
         </span>
       ),
     },
@@ -129,9 +133,7 @@ export function OwnerModulePlaceholder({
     {
       key: "status",
       header: "Listing",
-      renderCell: (row) => (
-        <StatusBadge status={row.published ? "PUBLISHED" : "DRAFT"} />
-      ),
+      renderCell: (row) => <StatusBadge status={row.listingStatus} />,
     },
   ];
 
@@ -197,14 +199,14 @@ export function OwnerModulePlaceholder({
                       <div>
                         <p className="font-bold text-foreground">{row.roomNo}</p>
                         <p className="text-xs text-muted-foreground">
-                          {row.floorLabel} · {row.categoryLabel} · {row.coolingLabel}
+                          {row.floorLabel} · {row.sharingLabel} · {row.coolingLabel}
                         </p>
                       </div>
-                      <StatusBadge status={row.published ? "PUBLISHED" : "DRAFT"} />
+                      <StatusBadge status={row.listingStatus} />
                     </div>
                     <div className="flex items-center justify-between border-t border-border pt-2.5 text-xs">
                       <span className="staynest-money font-medium text-muted-foreground">
-                        {row.availableBedCount} / {row.beds.length} free
+                        {row.bedSummary.availableBeds} / {row.bedSummary.totalBeds} free
                       </span>
                       <span className="staynest-money font-bold text-foreground">
                         {formatMoney(row.monthlyRent)} / month

@@ -1,5 +1,5 @@
 import { getTodayIsoDate } from "@/lib/validations/public-search";
-import { MOCK_SESSIONS } from "@/mock/data/seed";
+import { canCallerAccessProperty, type VerifiedCallerContext } from "@/mock/repositories/tenant-context";
 import {
   runtimeBookings,
   runtimeOnboardingRecords,
@@ -54,8 +54,10 @@ export function createEmptyCheckInChecklist(): OwnerCheckInChecklistStateDto {
 export function createDefaultOnboardingRecord(
   booking: OwnerBookingDto,
   linkedResident: OwnerResidentDto | undefined,
+  actorLabel?: string,
 ): OwnerOnboardingRecordDto {
   const alreadyCheckedIn = booking.bookingStatus === "CHECKED_IN";
+  const resolvedActor = actorLabel || "Organization Desk";
   const documents: OwnerOnboardingDocumentDto[] =
     DEFAULT_ONBOARDING_DOCUMENT_TEMPLATES.map((tpl) => ({
       type: tpl.type,
@@ -63,7 +65,7 @@ export function createDefaultOnboardingRecord(
       isMandatory: tpl.isMandatory,
       status: alreadyCheckedIn && tpl.isMandatory ? "VERIFIED" : "NOT_SUBMITTED",
       updatedAtIso: alreadyCheckedIn ? booking.updatedAtIso : undefined,
-      updatedBy: alreadyCheckedIn ? `${MOCK_SESSIONS.owner.displayName} (Owner)` : undefined,
+      updatedBy: alreadyCheckedIn ? resolvedActor : undefined,
     }));
 
   const checklist: OwnerCheckInChecklistStateDto = alreadyCheckedIn
@@ -102,21 +104,23 @@ export function createDefaultOnboardingRecord(
       ? (linkedResident?.moveInDate ?? booking.moveInDate)
       : undefined,
     checkInCompletedAtIso: alreadyCheckedIn ? booking.updatedAtIso : undefined,
-    checkInCompletedBy: alreadyCheckedIn
-      ? `${MOCK_SESSIONS.owner.displayName} (Owner)`
-      : undefined,
+    checkInCompletedBy: alreadyCheckedIn ? resolvedActor : undefined,
   };
 }
 
 export function getOrCreateOnboardingRecord(
   booking: OwnerBookingDto,
   linkedResident: OwnerResidentDto | undefined,
+  actorLabel?: string,
 ): OwnerOnboardingRecordDto {
   let rec = runtimeOnboardingRecords.find(
-    (o) => o.bookingId === booking.id && o.propertyId === booking.propertyId,
+    (o) =>
+      o.orgId === booking.orgId &&
+      o.bookingId === booking.id &&
+      o.propertyId === booking.propertyId,
   );
   if (!rec) {
-    rec = createDefaultOnboardingRecord(booking, linkedResident);
+    rec = createDefaultOnboardingRecord(booking, linkedResident, actorLabel);
   } else if (linkedResident && !rec.residentId) {
     rec.residentId = linkedResident.id;
     rec.residentInfoVerified = true;
@@ -159,7 +163,10 @@ export function evaluateOnboardingRoomAllocation(
   }
 
   const room = runtimeRooms.find(
-    (r) => r.id === booking.assignedRoomId && r.propertyId === booking.propertyId,
+    (r) =>
+      r.orgId === booking.orgId &&
+      r.id === booking.assignedRoomId &&
+      r.propertyId === booking.propertyId,
   );
   if (!room) {
     return {
@@ -204,6 +211,7 @@ export function evaluateOnboardingRoomAllocation(
       const otherBooking = runtimeBookings.find(
         (other) =>
           other.id !== booking.id &&
+          other.orgId === booking.orgId &&
           other.propertyId === booking.propertyId &&
           other.assignedRoomId === room.id &&
           (other.bookingStatus === "CONFIRMED" ||
@@ -262,6 +270,7 @@ export function evaluateOnboardingRoomAllocation(
     const otherActiveResident = runtimeResidents.find(
       (r) =>
         r.id !== linkedResident?.id &&
+        r.orgId === booking.orgId &&
         r.propertyId === booking.propertyId &&
         r.assignedRoomId === room.id &&
         (r.assignedBedId === bed.id || r.occupancyMode === "EXCLUSIVE_ROOM") &&
@@ -281,6 +290,7 @@ export function evaluateOnboardingRoomAllocation(
     const conflictingBooking = runtimeBookings.find(
       (other) =>
         other.id !== booking.id &&
+        other.orgId === booking.orgId &&
         other.propertyId === booking.propertyId &&
         other.assignedRoomId === room.id &&
         (other.assignedBedId === bed.id ||
@@ -313,6 +323,7 @@ export function buildOnboardingPaymentSummary(
 ): OwnerOnboardingPaymentSummaryDto {
   const propertyPayments = runtimePayments.filter(
     (p) =>
+      p.orgId === booking.orgId &&
       p.propertyId === booking.propertyId &&
       (p.bookingId === booking.id ||
         (linkedResident && p.residentId === linkedResident.id)),
@@ -400,11 +411,15 @@ export function findMissingCheckInChecklistLabels(
 export function buildOnboardingSummaryItem(
   booking: OwnerBookingDto,
   propertyName: string,
+  caller?: VerifiedCallerContext,
 ): OwnerOnboardingSummaryItemDto {
   const linkedResident = runtimeResidents.find(
-    (r) => r.sourceBookingId === booking.id && r.propertyId === booking.propertyId,
+    (r) =>
+      r.orgId === booking.orgId &&
+      r.sourceBookingId === booking.id &&
+      r.propertyId === booking.propertyId,
   );
-  const rec = getOrCreateOnboardingRecord(booking, linkedResident);
+  const rec = getOrCreateOnboardingRecord(booking, linkedResident, caller?.actorLabel);
   const roomAllocation = evaluateOnboardingRoomAllocation(booking, linkedResident);
   const paymentSummary = buildOnboardingPaymentSummary(booking, linkedResident);
   const todayIso = getTodayIsoDate();
@@ -432,9 +447,9 @@ export function buildOnboardingSummaryItem(
   }
 
   const eligibilityBlockers: string[] = [];
-  if (!MOCK_SESSIONS.owner.assignedPropertyIds.includes(booking.propertyId)) {
+  if (caller && !canCallerAccessProperty(caller, booking.propertyId)) {
     eligibilityBlockers.push(
-      "Owner account is not authorized for this property.",
+      "Active account is not authorized for this property.",
     );
   }
 

@@ -7,6 +7,7 @@ import type {
   OwnerRoomInventoryQueryParams,
   OwnerRoomInventoryResultDto,
   OwnerRoomSortOption,
+  PublicRoomCatalogItemDto,
   RoomCatalogItemDto,
   RoomListingStatus,
   SaveOwnerPhysicalRoomInput,
@@ -15,6 +16,7 @@ import type {
 export { roomCatalogService };
 export type {
   BedAvailabilityState,
+  PublicRoomCatalogItemDto,
   RoomCatalogItemDto,
   OwnerPhysicalRoomDto,
   OwnerRoomBedDto,

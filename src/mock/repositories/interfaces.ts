@@ -78,6 +78,7 @@ import type {
   OwnerStaffQueryParams,
   OnboardResidentFromBookingInput,
   PropertySummaryDto,
+  PublicRoomCatalogItemDto,
   PublishCmsContentInput,
   RecordMealAttendanceInput,
   RecordOwnerPaymentInput,
@@ -104,7 +105,6 @@ import type {
   ReviewOwnerMealRequestInput,
   ReviewOwnerMoveOutRequestInput,
   ReviewOwnerRenewalInput,
-  RoomCatalogItemDto,
   SaveCmsAmenitiesDraftInput,
   SaveCmsGalleryAssetInput,
   SaveCmsHomepageDraftInput,
@@ -164,7 +164,7 @@ export interface IRoomCatalogRepository {
     categoryCode?: string;
     coolingCode?: string;
     search?: string;
-  }): Promise<ApiResponse<RoomCatalogItemDto[]>>;
+  }): Promise<ApiResponse<PublicRoomCatalogItemDto[]>>;
   listOwnerRooms(
     params: OwnerRoomInventoryQueryParams,
   ): Promise<ApiResponse<OwnerRoomInventoryResultDto>>;
