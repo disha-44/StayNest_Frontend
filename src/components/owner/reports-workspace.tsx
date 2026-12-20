@@ -262,6 +262,9 @@ function ReportsWorkspaceContent() {
         ]);
       }
     } else if (category === "INCOME_EXPENSES") {
+      if (data.incomeExpenses.isRestricted) {
+        return;
+      }
       if (financeSubTab === "payments") {
         slug = "payments-collected";
         headers = [
@@ -851,7 +854,12 @@ function ReportsWorkspaceContent() {
           <Button
             type="button"
             size="sm"
-            disabled={!data || !clientRangeCheck.ok}
+            disabled={
+              !data ||
+              !clientRangeCheck.ok ||
+              (category === "INCOME_EXPENSES" &&
+                Boolean(data.incomeExpenses.isRestricted))
+            }
             onClick={handleExportCsv}
           >
             <Download className="mr-1.5 h-3.5 w-3.5" />
@@ -1400,6 +1408,23 @@ function ReportsWorkspaceContent() {
           {/* 3. INCOME & EXPENSES                                            */}
           {/* ============================================================== */}
           <TabsContent value="INCOME_EXPENSES" className="space-y-5">
+            {data.incomeExpenses.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {data.incomeExpenses.scopeLabel}
+                    </p>
+                    <p className="text-xs text-amber-900">
+                      {data.incomeExpenses.restrictedReason ??
+                        data.incomeExpenses.depositNotice}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-3.5 text-xs text-indigo-950">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#4138C2]" />
               <p>
@@ -1598,6 +1623,8 @@ function ReportsWorkspaceContent() {
                 </div>
                 <Pagination meta={expPage.meta} onPageChange={setTablePage} />
               </div>
+            )}
+              </>
             )}
           </TabsContent>
 

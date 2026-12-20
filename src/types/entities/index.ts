@@ -1874,6 +1874,8 @@ export interface ReportPaymentModePointDto {
 export interface OwnerIncomeExpenseReportDto {
   scopeLabel: string;
   depositNotice: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
   totalIncomeCollected: number;
   rentCollected: number;
   depositCollected: number;

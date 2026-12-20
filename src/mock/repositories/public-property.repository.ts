@@ -8,6 +8,8 @@ import {
   hydrateRuntimeStore,
   persistRuntimeInquiries,
   runtimeCmsProperties,
+  runtimeOperationalSettings,
+  runtimeOrganizations,
   runtimeProperties,
   runtimePublicInquiries,
 } from "@/mock/repositories/booking-inventory-store";
@@ -114,18 +116,44 @@ const INQUIRY_IN_FLIGHT_STORE = new Map<
   Promise<ApiResponse<PublicInquiryReceiptDto>>
 >();
 
+function stripPublicFeaturedOrg(
+  base: PublicFeaturedPropertyDto,
+): PublicFeaturedPropertyDto {
+  const { orgId: _stripped, ...clean } = base as PublicFeaturedPropertyDto & {
+    orgId?: unknown;
+  };
+  return clean;
+}
+
 function resolveCmsPublishedProperty(base: PublicFeaturedPropertyDto): {
   isVisible: boolean;
   featured: PublicFeaturedPropertyDto;
   detailExtension?: PropertyDetailExtension;
   publishedSnapshot?: CmsPropertySnapshotDto;
 } {
-  const cmsRecord = runtimeCmsProperties.find((c) => c.propertyId === base.id);
+  const cleanBase = stripPublicFeaturedOrg(base);
+  const runtimeProp = runtimeProperties.find((p) => p.id === cleanBase.id);
+  const owningOrg = runtimeProp
+    ? runtimeOrganizations.find((o) => o.id === runtimeProp.orgId)
+    : undefined;
+  if (
+    !runtimeProp ||
+    runtimeProp.status !== "ACTIVE" ||
+    !runtimeProp.published ||
+    !owningOrg ||
+    owningOrg.status !== "ACTIVE"
+  ) {
+    return { isVisible: false, featured: cleanBase };
+  }
+
+  const cmsRecord = runtimeCmsProperties.find(
+    (c) => c.orgId === runtimeProp.orgId && c.propertyId === cleanBase.id,
+  );
   if (!cmsRecord) {
-    return { isVisible: true, featured: base };
+    return { isVisible: true, featured: cleanBase };
   }
   if (cmsRecord.publicationStatus !== "PUBLISHED" || !cmsRecord.published) {
-    return { isVisible: false, featured: base };
+    return { isVisible: false, featured: cleanBase };
   }
 
   const pub = cmsRecord.published;
@@ -186,8 +214,8 @@ function resolveCmsPublishedProperty(base: PublicFeaturedPropertyDto): {
       ? Math.min(...mappedCategories.map((rc) => rc.monthlyRent))
       : base.startingMonthlyRent;
 
-  const featured: PublicFeaturedPropertyDto = {
-    ...base,
+  const featured: PublicFeaturedPropertyDto = stripPublicFeaturedOrg({
+    ...cleanBase,
     name: pub.profile.displayName,
     propertyTypeLabel: pub.profile.propertyTypeLabel,
     accommodationType: pub.profile.accommodationType,
@@ -480,7 +508,12 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
     }
 
     const property = propertyResponse.data;
-    const cmsRecord = runtimeCmsProperties.find((c) => c.propertyId === property.id);
+    const runtimeProp = runtimeProperties.find((p) => p.id === property.id);
+    const cmsRecord = runtimeCmsProperties.find(
+      (c) =>
+        c.propertyId === property.id &&
+        (!runtimeProp || c.orgId === runtimeProp.orgId),
+    );
     const publishedSnapshot =
       cmsRecord?.publicationStatus === "PUBLISHED" ? cmsRecord.published ?? undefined : undefined;
     const normalizedCategoryKey = roomCategorySlug.trim().toLowerCase();
@@ -611,13 +644,113 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
   async submitInquiry(
     payload: PublicInquirySubmissionDto,
   ): Promise<ApiResponse<PublicInquiryReceiptDto>> {
-    const dedupeKey = payload.idempotencyKey?.trim();
-    if (dedupeKey) {
-      const existing = INQUIRY_IDEMPOTENCY_STORE.get(dedupeKey);
+    const fieldErrors: Record<string, string[]> = {};
+    if (!payload.fullName.trim()) {
+      fieldErrors.fullName = ["Full name is required"];
+    }
+    if (!/^[6-9]\d{9}$/.test(payload.phone.trim())) {
+      fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number"];
+    }
+    if (!payload.propertyName.trim()) {
+      fieldErrors.propertyName = ["Property context is required"];
+    }
+    const cleanDate = payload.preferredDate?.trim() ?? "";
+    if (cleanDate && !isUpcomingIsoDate(cleanDate)) {
+      fieldErrors.preferredDate = ["Select today or a valid future date"];
+    }
+
+    if (Object.keys(fieldErrors).length > 0) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Please review the highlighted fields before submitting.",
+          fieldErrors,
+        }),
+        requestId: generateRequestId("INQ"),
+      };
+    }
+
+    hydrateRuntimeStore();
+    const trimmedSlug = payload.propertySlug?.trim().toLowerCase();
+    const trimmedName = payload.propertyName.trim().toLowerCase();
+    const matchedProperty = payload.propertyId?.trim()
+      ? MOCK_FEATURED_PROPERTIES.find((prop) => prop.id === payload.propertyId?.trim())
+      : trimmedSlug
+        ? MOCK_FEATURED_PROPERTIES.find((prop) => prop.slug.toLowerCase() === trimmedSlug)
+        : MOCK_FEATURED_PROPERTIES.find(
+            (prop) => prop.name.toLowerCase() === trimmedName,
+          );
+
+    const resolved = matchedProperty
+      ? resolveCmsPublishedProperty(matchedProperty)
+      : null;
+    const erpProperty = matchedProperty
+      ? runtimeProperties.find((p) => p.id === matchedProperty.id)
+      : undefined;
+
+    if (!matchedProperty || !resolved?.isVisible || !erpProperty) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message:
+            "The requested accommodation could not be found or is no longer accepting inquiries.",
+        }),
+        requestId: generateRequestId("INQ"),
+      };
+    }
+
+    const opSettings = runtimeOperationalSettings.find(
+      (s) => s.orgId === erpProperty.orgId && s.propertyId === erpProperty.id,
+    );
+    if (
+      payload.mode === "VISIT_REQUEST" &&
+      opSettings &&
+      opSettings.allowPublicVisitRequests === false
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Property visit requests are currently disabled for this accommodation.",
+        }),
+        requestId: generateRequestId("INQ"),
+      };
+    }
+
+    const extension =
+      resolved.detailExtension ??
+      MOCK_PROPERTY_DETAIL_EXTENSIONS[resolved.featured.slug] ??
+      buildDetailExtensionFallback(resolved.featured);
+    const requestedCatId = payload.roomCategoryId?.trim();
+    let resolvedRoomCategoryName =
+      payload.roomCategoryName.trim() || "General room inquiry";
+    if (requestedCatId && requestedCatId.toLowerCase() !== "general") {
+      const matchedCategory = extension.roomCategories.find(
+        (rc) => rc.id === requestedCatId,
+      );
+      if (!matchedCategory) {
+        return {
+          success: false,
+          error: createApiErrorDetail(400, {
+            message:
+              "The selected room category is not available for this accommodation.",
+          }),
+          requestId: generateRequestId("INQ"),
+        };
+      }
+      resolvedRoomCategoryName = matchedCategory.name;
+    }
+
+    const rawDedupeKey = payload.idempotencyKey?.trim();
+    const scopedDedupeKey = rawDedupeKey
+      ? `${erpProperty.orgId}:${erpProperty.id}:${payload.mode}:${rawDedupeKey}`
+      : undefined;
+    if (scopedDedupeKey) {
+      const existing = INQUIRY_IDEMPOTENCY_STORE.get(scopedDedupeKey);
       if (existing) {
         return buildMockSuccess(existing);
       }
-      const inFlight = INQUIRY_IN_FLIGHT_STORE.get(dedupeKey);
+      const inFlight = INQUIRY_IN_FLIGHT_STORE.get(scopedDedupeKey);
       if (inFlight) {
         return inFlight;
       }
@@ -645,40 +778,14 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
         }
       }
 
-      const fieldErrors: Record<string, string[]> = {};
-      if (!payload.fullName.trim()) {
-        fieldErrors.fullName = ["Full name is required"];
-      }
-      if (!/^[6-9]\d{9}$/.test(payload.phone.trim())) {
-        fieldErrors.phone = ["Enter a valid 10-digit Indian mobile number"];
-      }
-      if (!payload.propertyName.trim()) {
-        fieldErrors.propertyName = ["Property context is required"];
-      }
-      const cleanDate = payload.preferredDate?.trim() ?? "";
-      if (cleanDate && !isUpcomingIsoDate(cleanDate)) {
-        fieldErrors.preferredDate = ["Select today or a valid future date"];
-      }
-
-      if (Object.keys(fieldErrors).length > 0) {
-        return {
-          success: false,
-          error: createApiErrorDetail(422, {
-            message: "Please review the highlighted fields before submitting.",
-            fieldErrors,
-          }),
-          requestId: generateRequestId("INQ"),
-        };
-      }
-
       const copy = INQUIRY_RECEIPT_COPY[payload.mode];
       const receipt: PublicInquiryReceiptDto = {
         inquiryReferenceId: generateRequestId("INQ"),
         mode: payload.mode,
         inquiryTypeLabel: copy.typeLabel,
         confirmationHeading: copy.heading,
-        propertyName: payload.propertyName.trim(),
-        roomCategoryName: payload.roomCategoryName.trim() || "General room inquiry",
+        propertyName: resolved.featured.name,
+        roomCategoryName: resolvedRoomCategoryName,
         preferredDate: cleanDate || undefined,
         statusLabel: copy.statusLabel,
         nextStepMessage: copy.nextStep,
@@ -686,56 +793,43 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
         isDemoMock: true,
       };
 
-      const matchedProperty = MOCK_FEATURED_PROPERTIES.find(
-        (prop) =>
-          (payload.propertyId && prop.id === payload.propertyId) ||
-          (payload.propertySlug && prop.slug === payload.propertySlug) ||
-          prop.name.toLowerCase() === payload.propertyName.trim().toLowerCase(),
-      );
+      runtimePublicInquiries.unshift({
+        id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        inquiryReferenceId: receipt.inquiryReferenceId,
+        orgId: erpProperty.orgId,
+        mode: payload.mode,
+        modeLabel: copy.typeLabel,
+        propertyId: matchedProperty.id,
+        propertySlug: matchedProperty.slug,
+        propertyName: resolved.featured.name,
+        roomCategoryId: requestedCatId || undefined,
+        roomCategoryName: receipt.roomCategoryName,
+        fullName: payload.fullName.trim(),
+        phone: payload.phone.trim(),
+        preferredMoveInDate: receipt.preferredDate,
+        notes: payload.notes?.trim() || undefined,
+        conversionStatus: "NEW",
+        createdAtIso: receipt.receivedAtIso,
+        isDemoMock: true,
+      });
+      persistRuntimeInquiries();
 
-      if (matchedProperty) {
-        hydrateRuntimeStore();
-        const erpProperty = runtimeProperties.find((p) => p.id === matchedProperty.id);
-        if (erpProperty) {
-          runtimePublicInquiries.unshift({
-            id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-            inquiryReferenceId: receipt.inquiryReferenceId,
-            orgId: erpProperty.orgId,
-            mode: payload.mode,
-            modeLabel: copy.typeLabel,
-            propertyId: matchedProperty.id,
-            propertySlug: matchedProperty.slug,
-            propertyName: matchedProperty.name,
-            roomCategoryId: payload.roomCategoryId,
-            roomCategoryName: receipt.roomCategoryName,
-            fullName: payload.fullName.trim(),
-            phone: payload.phone.trim(),
-            preferredMoveInDate: receipt.preferredDate,
-            notes: payload.notes?.trim() || undefined,
-            conversionStatus: "NEW",
-            createdAtIso: receipt.receivedAtIso,
-            isDemoMock: true,
-          });
-          persistRuntimeInquiries();
-        }
-      }
-
-      if (dedupeKey) {
-        INQUIRY_IDEMPOTENCY_STORE.set(dedupeKey, receipt);
+      if (scopedDedupeKey) {
+        INQUIRY_IDEMPOTENCY_STORE.set(scopedDedupeKey, receipt);
       }
 
       return buildMockSuccess(receipt);
     })();
 
-    if (dedupeKey) {
-      INQUIRY_IN_FLIGHT_STORE.set(dedupeKey, work);
+    if (scopedDedupeKey) {
+      INQUIRY_IN_FLIGHT_STORE.set(scopedDedupeKey, work);
     }
 
     try {
       return await work;
     } finally {
-      if (dedupeKey) {
-        INQUIRY_IN_FLIGHT_STORE.delete(dedupeKey);
+      if (scopedDedupeKey) {
+        INQUIRY_IN_FLIGHT_STORE.delete(scopedDedupeKey);
       }
     }
   }
@@ -743,6 +837,19 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
   async getPropertyRatingSummary(
     propertyId: string,
   ): Promise<ApiResponse<PublicPropertyRatingSummaryDto>> {
+    hydrateRuntimeStore();
+    const base = MOCK_FEATURED_PROPERTIES.find((p) => p.id === propertyId);
+    const resolved = base ? resolveCmsPublishedProperty(base) : null;
+    if (!resolved || !resolved.isVisible) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Reviews are not available for this accommodation.",
+        }),
+        requestId: generateRequestId("PUB"),
+      };
+    }
+
     const published = MOCK_PROPERTY_REVIEWS.filter(
       (r) => r.propertyId === propertyId && r.moderationStatus === "PUBLISHED",
     );
@@ -778,6 +885,19 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
   async listPropertyReviews(
     params: PublicReviewQueryParams,
   ): Promise<ApiResponse<PublicPropertyReviewDto[]>> {
+    hydrateRuntimeStore();
+    const base = MOCK_FEATURED_PROPERTIES.find((p) => p.id === params.propertyId);
+    const resolved = base ? resolveCmsPublishedProperty(base) : null;
+    if (!resolved || !resolved.isVisible) {
+      return {
+        success: false,
+        error: createApiErrorDetail(404, {
+          message: "Reviews are not available for this accommodation.",
+        }),
+        requestId: generateRequestId("PUB"),
+      };
+    }
+
     const sort = params.sort ?? "recent";
     const requestedPage = Math.max(1, params.page ?? 1);
     const pageSize = Math.min(20, Math.max(1, params.pageSize ?? 4));

@@ -1,5 +1,6 @@
 import { generateRequestId } from "@/lib/api/client";
 import { createApiErrorDetail } from "@/lib/api/errors";
+import { siteSeoConfig } from "@/lib/config/seo";
 import {
   APPROVED_PUBLIC_IMAGE_ASSETS,
   isApprovedPublicHref,
@@ -8,18 +9,28 @@ import {
 import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
 import {
-  DEFAULT_DEMO_ORG_ID,
   getCmsHomepageForOrg,
   hydrateRuntimeStore,
   persistRuntimeCms,
   runtimeCmsAuditLog,
+  runtimeCmsHomepageByOrg,
   runtimeCmsProperties,
   runtimeOperationalSettings,
-  runtimeProperties,
+  runtimePropertySettings,
   runtimeRooms,
 } from "@/mock/repositories/booking-inventory-store";
 import type { ICmsRepository } from "@/mock/repositories/interfaces";
-import type { ApiResponse } from "@/types/api";
+import {
+  executeWithStoreRollback,
+  snapshotArrayStore,
+  snapshotRecordStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
+import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
   AccommodationTypeCode,
   CmsAuditEntryDto,
@@ -31,6 +42,7 @@ import type {
   CmsSeoMetadataDto,
   DiscardCmsDraftInput,
   OwnerCmsWorkspaceDto,
+  PropertySummaryDto,
   PublishCmsContentInput,
   RemoveCmsGalleryAssetInput,
   ReorderCmsGalleryInput,
@@ -44,14 +56,45 @@ import type {
   UnpublishCmsPropertyInput,
 } from "@/types/entities";
 
-const OWNER_ACTOR = "Vikram Chatterjee (Owner · Demo)";
+const cmsHomepageIdempotency =
+  new TenantIdempotencyCache<CmsHomepageContentRecordDto>();
+const cmsProfileIdempotency =
+  new TenantIdempotencyCache<CmsPropertyContentRecordDto>();
+const cmsRoomCatIdempotency =
+  new TenantIdempotencyCache<CmsRoomCategoryPresentationDto>();
+const cmsGalleryIdempotency =
+  new TenantIdempotencyCache<CmsGalleryAssetDto[]>();
+const cmsSeoIdempotency = new TenantIdempotencyCache<CmsSeoMetadataDto>();
+const cmsWorkspaceIdempotency =
+  new TenantIdempotencyCache<OwnerCmsWorkspaceDto>();
 
-const processedHomepageMutations = new Map<string, CmsHomepageContentRecordDto>();
-const processedProfileMutations = new Map<string, CmsPropertyContentRecordDto>();
-const processedRoomCatMutations = new Map<string, CmsRoomCategoryPresentationDto>();
-const processedGalleryMutations = new Map<string, CmsGalleryAssetDto[]>();
-const processedSeoMutations = new Map<string, CmsSeoMetadataDto>();
-const processedWorkspaceMutations = new Map<string, OwnerCmsWorkspaceDto>();
+function authorizeCmsAccess(propertyId?: string):
+  | {
+      ok: true;
+      caller: VerifiedCallerContext;
+      property?: PropertySummaryDto;
+    }
+  | { ok: false; status: SupportedHttpErrorStatus; message: string } {
+  const access = requireOwnerOrStaffAccess({
+    propertyId,
+    requiredPermission: "cms.publish",
+  });
+  if (!access.ok) {
+    return { ok: false, status: access.status, message: access.message };
+  }
+  if (propertyId && !access.data.property) {
+    return {
+      ok: false,
+      status: 403,
+      message: "Unable to verify authorized property context for CMS.",
+    };
+  }
+  return {
+    ok: true,
+    caller: access.data.caller,
+    property: access.data.property,
+  };
+}
 
 const ACCOMMODATION_LABELS: Record<AccommodationTypeCode, string> = {
   LADIES: "Ladies PG",
@@ -106,35 +149,160 @@ function shouldSimulateFailure(flag?: boolean): boolean {
 }
 
 function appendCmsAudit(
+  caller: VerifiedCallerContext,
   entry: Omit<
     CmsAuditEntryDto,
     "id" | "orgId" | "timestampIso" | "actorLabel" | "isDemoMock"
-  > & { orgId?: string },
+  >,
 ): void {
-  const resolvedOrgId =
-    entry.orgId ??
-    (entry.propertyId
-      ? runtimeProperties.find((p) => p.id === entry.propertyId)?.orgId
-      : undefined) ??
-    DEFAULT_DEMO_ORG_ID;
   runtimeCmsAuditLog.unshift({
     id: generateRequestId("CMSAUD"),
     timestampIso: new Date().toISOString(),
-    actorLabel: OWNER_ACTOR,
+    actorLabel: caller.actorLabel,
     isDemoMock: true,
     ...entry,
-    orgId: resolvedOrgId,
+    orgId: caller.orgId,
   });
   if (runtimeCmsAuditLog.length > 40) {
     runtimeCmsAuditLog.length = 40;
   }
 }
 
+function ensureOrgPropertyCmsRecord(
+  orgId: string,
+  property: PropertySummaryDto,
+  actorLabel: string,
+): CmsPropertyContentRecordDto {
+  const existing = runtimeCmsProperties.find(
+    (c) => c.orgId === orgId && c.propertyId === property.id,
+  );
+  if (existing) {
+    return existing;
+  }
+
+  const settings = runtimePropertySettings.find(
+    (s) => s.orgId === orgId && s.propertyId === property.id,
+  );
+  const propertyRooms = runtimeRooms.filter(
+    (room) => room.orgId === orgId && room.propertyId === property.id,
+  );
+
+  const seenCategories = new Map<string, CmsRoomCategoryPresentationDto>();
+  propertyRooms.forEach((room) => {
+    const categoryId =
+      room.roomCategoryId ||
+      `rc_${property.id}_${room.categoryCode.toLowerCase()}`;
+    if (seenCategories.has(categoryId)) return;
+    const categoryName =
+      room.roomCategoryName ||
+      `${room.categoryLabel} ${room.coolingLabel}`;
+    const slug = categoryName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    seenCategories.set(categoryId, {
+      id: categoryId,
+      slug,
+      name: categoryName,
+      sharingLabel: room.categoryLabel,
+      coolingLabel: room.coolingLabel,
+      occupancyMode: room.occupancyMode ?? "PER_BED",
+      shortDescription: `${categoryName} rooms at ${property.name}.`,
+      fullDescription: `${categoryName} accommodation configured at ${property.name} in ${property.locality}, ${property.city}.`,
+      furnishingDetails: "Bed, mattress, wardrobe, study desk, and chair",
+      bathroomType: "Attached or shared washroom",
+      includedAmenityCodes: ["WIFI", "CLEANING"],
+      monthlyRent: room.monthlyRent,
+      securityDeposit: room.depositAmount,
+      billingIntervalLabel: "Monthly (per bed)",
+      currency: "INR",
+      publicationStatus: "DRAFT",
+      isFeatured: false,
+      sortOrder: seenCategories.size + 1,
+      linkedPhysicalRoomCount: 1,
+      linkedTotalBeds: room.beds.length,
+    });
+  });
+
+  const minRent =
+    propertyRooms.length > 0
+      ? Math.min(...propertyRooms.map((r) => r.monthlyRent))
+      : 10000;
+  const accommodationType: AccommodationTypeCode = "CO_LIVING";
+  const accommodationLabel = ACCOMMODATION_LABELS[accommodationType];
+  const nowIso = new Date().toISOString();
+
+  const created: CmsPropertyContentRecordDto = {
+    orgId,
+    propertyId: property.id,
+    propertyCode: property.code,
+    slug: property.slug,
+    publicationStatus: "DRAFT",
+    hasUnpublishedDraftChanges: true,
+    draft: {
+      profile: {
+        propertyId: property.id,
+        propertyCode: property.code,
+        slug: property.slug,
+        displayName: property.name,
+        propertyTypeCode: property.propertyTypeCode,
+        propertyTypeLabel: property.propertyTypeCode,
+        accommodationType,
+        accommodationTypeLabel: accommodationLabel,
+        locality: property.locality,
+        city: property.city,
+        publicAddressNote:
+          settings?.addressLine || `${property.locality}, ${property.city}`,
+        contactPhone: settings?.contactPhone || "9800000000",
+        contactEmail: settings?.contactEmail || "",
+        shortDescription: `${property.name} — ${accommodationLabel} residence in ${property.locality}, ${property.city}.`,
+        fullDescription: `${property.name} is managed within its organization storefront in ${property.locality}, ${property.city}. Complete profile details and publish when ready.`,
+        furnishingSummary:
+          "Furnished rooms equipped with beds, mattresses, storage cupboards, and work tables.",
+        mealServiceDescription:
+          "Property dining or pantry details configurable in website drafts.",
+        startingRentNote: `Starting from ₹${minRent.toLocaleString("en-IN")}/month (availability confirmed on inquiry)`,
+        billingIntervalLabel: "Monthly (per bed)",
+        occupancyModeLabel: "Per bed & room options",
+        securityDepositAmount: minRent,
+        includedServices: ["Wi-Fi access", "Scheduled housekeeping"],
+        additionalCharges: ["Electricity usage as per meter or plan"],
+        houseRules: {},
+        customRuleHighlights: [],
+        amenityCodes: ["WIFI", "CLEANING"],
+        amenityHighlights: {},
+        isFeatured: false,
+        featuredRoomCategoryIds: [],
+      },
+      roomCategories: Array.from(seenCategories.values()),
+      gallery: [],
+      seo: {
+        metaTitle: `${property.name} — ${accommodationLabel} in ${property.locality}, ${property.city}`,
+        metaDescription: `${property.name} managed accommodation in ${property.locality}, ${property.city}. Draft website profile awaiting publication.`,
+        ogTitle: `${property.name} | StayNest`,
+        ogDescription: `${property.name} in ${property.locality}, ${property.city}.`,
+        ogImageSrc: siteSeoConfig.defaultOgImage,
+        canonicalPath: `/properties/${property.slug}`,
+        noIndex: true,
+        homepageMetaTitle: siteSeoConfig.defaultTitle,
+        homepageMetaDescription: siteSeoConfig.defaultDescription,
+      },
+    },
+    published: null,
+    lastSavedAtIso: nowIso,
+    updatedBy: actorLabel,
+  };
+
+  runtimeCmsProperties.push(created);
+  return created;
+}
+
 function syncRoomCategoryOperationalMetrics(
   record: CmsPropertyContentRecordDto,
 ): void {
   const propertyRooms = runtimeRooms.filter(
-    (room) => room.propertyId === record.propertyId,
+    (room) =>
+      room.orgId === record.orgId && room.propertyId === record.propertyId,
   );
   for (const rc of record.draft.roomCategories) {
     const matchingRooms = propertyRooms.filter(
@@ -215,20 +383,23 @@ function computeReadinessChecks(
   ];
 }
 
-function buildWorkspaceSnapshot(propertyId: string): OwnerCmsWorkspaceDto | null {
+function buildWorkspaceSnapshot(
+  caller: VerifiedCallerContext,
+  property: PropertySummaryDto,
+): OwnerCmsWorkspaceDto {
   hydrateRuntimeStore();
-  const property = runtimeProperties.find((p) => p.id === propertyId);
-  const propertyCms = runtimeCmsProperties.find(
-    (c) => c.propertyId === propertyId,
+  const propertyCms = ensureOrgPropertyCmsRecord(
+    caller.orgId,
+    property,
+    caller.actorLabel,
   );
-  if (!property || !propertyCms) return null;
 
   syncRoomCategoryOperationalMetrics(propertyCms);
   const opSettings = runtimeOperationalSettings.find(
-    (o) => o.propertyId === propertyId,
+    (o) => o.orgId === caller.orgId && o.propertyId === property.id,
   );
 
-  const homepageRecord = getCmsHomepageForOrg(property.orgId);
+  const homepageRecord = getCmsHomepageForOrg(caller.orgId);
 
   return {
     property: cloneData(property),
@@ -245,8 +416,8 @@ function buildWorkspaceSnapshot(propertyId: string): OwnerCmsWorkspaceDto | null
     auditHistory: cloneData(
       runtimeCmsAuditLog.filter(
         (entry) =>
-          entry.orgId === property.orgId &&
-          (!entry.propertyId || entry.propertyId === propertyId),
+          entry.orgId === caller.orgId &&
+          (!entry.propertyId || entry.propertyId === property.id),
       ),
     ),
   };
@@ -281,10 +452,16 @@ export class MockCmsRepository implements ICmsRepository {
   async getOwnerCmsWorkspace(
     propertyId: string,
   ): Promise<ApiResponse<OwnerCmsWorkspaceDto>> {
-    const workspace = buildWorkspaceSnapshot(propertyId);
-    if (!workspace) {
-      return buildError(404, "Property CMS workspace not found.");
+    hydrateRuntimeStore();
+    const auth = authorizeCmsAccess(propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
     }
+
+    const workspace = buildWorkspaceSnapshot(auth.caller, auth.property);
     return buildSuccess(workspace);
   }
 
@@ -292,8 +469,23 @@ export class MockCmsRepository implements ICmsRepository {
     input: SaveCmsHomepageDraftInput,
   ): Promise<ApiResponse<CmsHomepageContentRecordDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedHomepageMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedHomepageMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok) {
+      return buildError(auth.status, auth.message);
+    }
+    const { caller } = auth;
+    const idempScope = input.propertyId ?? caller.orgId;
+
+    if (input.idempotencyKey) {
+      const cached = cmsHomepageIdempotency.get(
+        caller,
+        "saveHomepageDraft",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -348,59 +540,90 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please correct highlighted homepage fields.", fieldErrors);
     }
 
-    const orgId =
-      (input.propertyId
-        ? runtimeProperties.find((p) => p.id === input.propertyId)?.orgId
-        : undefined) ?? DEFAULT_DEMO_ORG_ID;
-    const homepageRecord = getCmsHomepageForOrg(orgId);
+    let snapshot: CmsHomepageContentRecordDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
 
-    homepageRecord.draft = cloneData(homepage);
-    if (input.seoMetaTitle !== undefined) {
-      homepageRecord.seoDraft.metaTitle = input.seoMetaTitle.trim();
-    }
-    if (input.seoMetaDescription !== undefined) {
-      homepageRecord.seoDraft.metaDescription = input.seoMetaDescription.trim();
-    }
-    if (input.seoOgImageSrc !== undefined) {
-      homepageRecord.seoDraft.ogImageSrc = input.seoOgImageSrc.trim();
-    }
-    homepageRecord.hasUnpublishedDraftChanges = true;
-    homepageRecord.lastSavedAtIso = new Date().toISOString();
-    homepageRecord.updatedBy = OWNER_ACTOR;
+          homepageRecord.draft = cloneData(homepage);
+          if (input.seoMetaTitle !== undefined) {
+            homepageRecord.seoDraft.metaTitle = input.seoMetaTitle.trim();
+          }
+          if (input.seoMetaDescription !== undefined) {
+            homepageRecord.seoDraft.metaDescription =
+              input.seoMetaDescription.trim();
+          }
+          if (input.seoOgImageSrc !== undefined) {
+            homepageRecord.seoDraft.ogImageSrc = input.seoOgImageSrc.trim();
+          }
+          homepageRecord.hasUnpublishedDraftChanges = true;
+          homepageRecord.lastSavedAtIso = new Date().toISOString();
+          homepageRecord.updatedBy = caller.actorLabel;
 
-    appendCmsAudit({
-      orgId,
-      propertyId: input.propertyId,
-      scope: "HOMEPAGE",
-      action: "SAVE_DRAFT",
-      summary: `Saved Homepage draft ("${homepage.hero.headline.trim()}") — public homepage remains unchanged until published.`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(homepageRecord);
-    if (input.idempotencyKey) {
-      processedHomepageMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: auth.property?.id,
+            scope: "HOMEPAGE",
+            action: "SAVE_DRAFT",
+            summary: `Saved Homepage draft ("${homepage.hero.headline.trim()}") — public homepage remains unchanged until published.`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(homepageRecord);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save homepage draft due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsHomepageIdempotency.set(
+        caller,
+        "saveHomepageDraft",
+        idempScope,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async savePropertyProfileDraft(
     input: SaveCmsPropertyProfileDraftInput,
   ): Promise<ApiResponse<CmsPropertyContentRecordDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedProfileMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedProfileMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+
+    if (input.idempotencyKey) {
+      const cached = cmsProfileIdempotency.get(
+        caller,
+        "savePropertyProfileDraft",
+        property.id,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
         500,
         "Unable to save property content draft right now (simulated failure). Please retry.",
       );
-    }
-
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) {
-      return buildError(404, "Property CMS record not found.");
     }
 
     const fieldErrors: Record<string, string[]> = {};
@@ -428,62 +651,111 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please correct highlighted property fields.", fieldErrors);
     }
 
-    // Preserve immutable identifiers: propertyId, propertyCode, slug, propertyTypeCode
-    const profile = record.draft.profile;
-    profile.displayName = input.displayName.trim();
-    profile.propertyTypeLabel = input.propertyTypeLabel.trim();
-    profile.accommodationType = input.accommodationType;
-    profile.accommodationTypeLabel = ACCOMMODATION_LABELS[input.accommodationType];
-    profile.locality = input.locality.trim();
-    profile.city = input.city.trim();
-    profile.publicAddressNote = input.publicAddressNote.trim();
-    profile.contactPhone = input.contactPhone.trim();
-    profile.contactEmail = cleanEmail;
-    profile.shortDescription = input.shortDescription.trim();
-    profile.fullDescription = input.fullDescription.trim();
-    profile.furnishingSummary = input.furnishingSummary.trim();
-    profile.mealServiceDescription = input.mealServiceDescription.trim();
-    profile.startingRentNote = input.startingRentNote.trim();
-    profile.includedServices = input.includedServices
-      .map((s) => s.trim())
-      .filter(Boolean);
-    profile.additionalCharges = input.additionalCharges
-      .map((s) => s.trim())
-      .filter(Boolean);
-    profile.houseRules = {
-      visitorPolicy: input.houseRules.visitorPolicy?.trim() || undefined,
-      entryTiming: input.houseRules.entryTiming?.trim() || undefined,
-      foodPolicy: input.houseRules.foodPolicy?.trim() || undefined,
-      smokingPolicy: input.houseRules.smokingPolicy?.trim() || undefined,
-      cancellationPolicy: input.houseRules.cancellationPolicy?.trim() || undefined,
-    };
-    profile.isFeatured = input.isFeatured;
+    let snapshot: CmsPropertyContentRecordDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
 
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
+          // Preserve immutable identifiers: propertyId, propertyCode, slug, propertyTypeCode
+          const profile = record.draft.profile;
+          profile.displayName = input.displayName.trim();
+          profile.propertyTypeLabel = input.propertyTypeLabel.trim();
+          profile.accommodationType = input.accommodationType;
+          profile.accommodationTypeLabel =
+            ACCOMMODATION_LABELS[input.accommodationType];
+          profile.locality = input.locality.trim();
+          profile.city = input.city.trim();
+          profile.publicAddressNote = input.publicAddressNote.trim();
+          profile.contactPhone = input.contactPhone.trim();
+          profile.contactEmail = cleanEmail;
+          profile.shortDescription = input.shortDescription.trim();
+          profile.fullDescription = input.fullDescription.trim();
+          profile.furnishingSummary = input.furnishingSummary.trim();
+          profile.mealServiceDescription = input.mealServiceDescription.trim();
+          profile.startingRentNote = input.startingRentNote.trim();
+          profile.includedServices = input.includedServices
+            .map((s) => s.trim())
+            .filter(Boolean);
+          profile.additionalCharges = input.additionalCharges
+            .map((s) => s.trim())
+            .filter(Boolean);
+          profile.houseRules = {
+            visitorPolicy: input.houseRules.visitorPolicy?.trim() || undefined,
+            entryTiming: input.houseRules.entryTiming?.trim() || undefined,
+            foodPolicy: input.houseRules.foodPolicy?.trim() || undefined,
+            smokingPolicy: input.houseRules.smokingPolicy?.trim() || undefined,
+            cancellationPolicy:
+              input.houseRules.cancellationPolicy?.trim() || undefined,
+          };
+          profile.isFeatured = input.isFeatured;
 
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "PROPERTY",
-      action: "SAVE_DRAFT",
-      summary: `Saved public property info draft for ${profile.displayName} (${record.slug}).`,
-    });
-    persistRuntimeCms();
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    const snapshot = cloneData(record);
-    if (input.idempotencyKey) {
-      processedProfileMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "PROPERTY",
+            action: "SAVE_DRAFT",
+            summary: `Saved public property info draft for ${profile.displayName} (${record.slug}).`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save property profile draft due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsProfileIdempotency.set(
+        caller,
+        "savePropertyProfileDraft",
+        property.id,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async saveRoomCategoryDraft(
     input: SaveCmsRoomCategoryDraftInput,
   ): Promise<ApiResponse<CmsRoomCategoryPresentationDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedRoomCatMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedRoomCatMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.roomCategoryId}`;
+
+    if (input.idempotencyKey) {
+      const cached = cmsRoomCatIdempotency.get(
+        caller,
+        "saveRoomCategoryDraft",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -491,14 +763,6 @@ export class MockCmsRepository implements ICmsRepository {
         "Unable to save room category draft right now (simulated failure). Please retry.",
       );
     }
-
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
-
-    const category = record.draft.roomCategories.find(
-      (rc) => rc.id === input.roomCategoryId,
-    );
-    if (!category) return buildError(404, "Room category not found for this property.");
 
     const fieldErrors: Record<string, string[]> = {};
     if (!input.name.trim()) fieldErrors.name = ["Category display title is required"];
@@ -519,45 +783,110 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please fix highlighted room category fields.", fieldErrors);
     }
 
-    // Preserve immutable id & slug; operational physical room / bed allocations remain untouched
-    category.name = input.name.trim();
-    category.shortDescription = input.shortDescription.trim();
-    category.fullDescription = input.fullDescription.trim();
-    category.furnishingDetails = input.furnishingDetails.trim();
-    category.bathroomType = input.bathroomType.trim();
-    category.includedAmenityCodes = Array.from(new Set(input.includedAmenityCodes));
-    category.monthlyRent = Math.round(input.monthlyRent);
-    category.securityDeposit = Math.round(input.securityDeposit);
-    category.publicationStatus = input.publicationStatus;
-    category.isFeatured = input.isFeatured;
-    category.sortOrder = Math.max(1, Math.round(input.sortOrder));
-
-    syncRoomCategoryOperationalMetrics(record);
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "ROOM_CATEGORY",
-      action: "SAVE_DRAFT",
-      summary: `Updated draft presentation for "${category.name}" (${category.publicationStatus}).`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(category);
-    if (input.idempotencyKey) {
-      processedRoomCatMutations.set(input.idempotencyKey, snapshot);
+    const existingRecordCheck = ensureOrgPropertyCmsRecord(
+      caller.orgId,
+      property,
+      caller.actorLabel,
+    );
+    if (
+      !existingRecordCheck.draft.roomCategories.some(
+        (rc) => rc.id === input.roomCategoryId,
+      )
+    ) {
+      return buildError(404, "Room category not found for this property.");
     }
-    return buildSuccess(snapshot);
+
+    let snapshot: CmsRoomCategoryPresentationDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const category = record.draft.roomCategories.find(
+            (rc) => rc.id === input.roomCategoryId,
+          )!;
+
+          // Preserve immutable id & slug; operational physical room / bed allocations remain untouched
+          category.name = input.name.trim();
+          category.shortDescription = input.shortDescription.trim();
+          category.fullDescription = input.fullDescription.trim();
+          category.furnishingDetails = input.furnishingDetails.trim();
+          category.bathroomType = input.bathroomType.trim();
+          category.includedAmenityCodes = Array.from(
+            new Set(input.includedAmenityCodes),
+          );
+          category.monthlyRent = Math.round(input.monthlyRent);
+          category.securityDeposit = Math.round(input.securityDeposit);
+          category.publicationStatus = input.publicationStatus;
+          category.isFeatured = input.isFeatured;
+          category.sortOrder = Math.max(1, Math.round(input.sortOrder));
+
+          syncRoomCategoryOperationalMetrics(record);
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
+
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "ROOM_CATEGORY",
+            action: "SAVE_DRAFT",
+            summary: `Updated draft presentation for "${category.name}" (${category.publicationStatus}).`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(category);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save room category draft due to a persistence failure. Changes were rolled back.",
+      );
+    }
+
+    if (input.idempotencyKey && snapshot) {
+      cmsRoomCatIdempotency.set(
+        caller,
+        "saveRoomCategoryDraft",
+        idempScope,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async saveGalleryAsset(
     input: SaveCmsGalleryAssetInput,
   ): Promise<ApiResponse<CmsGalleryAssetDto[]>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedGalleryMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedGalleryMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.assetId ?? "new"}`;
+
+    if (input.idempotencyKey) {
+      const cached = cmsGalleryIdempotency.get(
+        caller,
+        "saveGalleryAsset",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -565,9 +894,6 @@ export class MockCmsRepository implements ICmsRepository {
         "Unable to save gallery image right now (simulated failure). Please retry.",
       );
     }
-
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
 
     const fieldErrors: Record<string, string[]> = {};
     if (!isApprovedPublicMediaUrl(input.src)) {
@@ -603,191 +929,361 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please fix gallery image details.", fieldErrors);
     }
 
+    const preCheckRecord = ensureOrgPropertyCmsRecord(
+      caller.orgId,
+      property,
+      caller.actorLabel,
+    );
+    if (
+      input.assetId &&
+      !preCheckRecord.draft.gallery.some((img) => img.id === input.assetId)
+    ) {
+      return buildError(404, "Gallery image not found.");
+    }
+
     const now = new Date().toISOString();
     const cleanSrc = input.src.trim();
 
-    if (input.assetId) {
-      const existing = record.draft.gallery.find((img) => img.id === input.assetId);
-      if (!existing) return buildError(404, "Gallery image not found.");
+    let snapshot: CmsGalleryAssetDto[] | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
 
-      existing.src = cleanSrc;
-      existing.alt = input.alt.trim();
-      existing.caption = input.caption.trim();
-      existing.association = input.association;
-      existing.roomCategoryId =
-        input.association === "PROPERTY" ? undefined : input.roomCategoryId?.trim();
-      existing.roomNoLabel =
-        input.association === "ROOM" ? input.roomNoLabel?.trim() || undefined : undefined;
-      existing.isPublicApproved = input.isPublicApproved;
-      existing.isPublished = input.isPublished;
-      if (input.isCover) {
-        record.draft.gallery.forEach((item) => {
-          item.isCover = item.id === existing.id;
-        });
-      } else {
-        existing.isCover = false;
-      }
-      if (input.sortOrder !== undefined) {
-        existing.sortOrder = Math.max(1, input.sortOrder);
-      }
-      existing.updatedAtIso = now;
-    } else {
-      const newAsset: CmsGalleryAssetDto = {
-        id: generateRequestId("CMSIMG"),
-        propertyId: record.propertyId,
-        src: cleanSrc,
-        alt: input.alt.trim(),
-        caption: input.caption.trim(),
-        association: input.association,
-        roomCategoryId:
-          input.association === "PROPERTY" ? undefined : input.roomCategoryId?.trim(),
-        roomNoLabel:
-          input.association === "ROOM" ? input.roomNoLabel?.trim() || undefined : undefined,
-        isPublicApproved: input.isPublicApproved,
-        isCover: input.isCover,
-        sortOrder: input.sortOrder ?? record.draft.gallery.length + 1,
-        isPublished: input.isPublished,
-        width: 1200,
-        height: 900,
-        updatedAtIso: now,
-      };
-      if (newAsset.isCover) {
-        record.draft.gallery.forEach((item) => {
-          item.isCover = false;
-        });
-      }
-      record.draft.gallery.push(newAsset);
+          if (input.assetId) {
+            const existing = record.draft.gallery.find(
+              (img) => img.id === input.assetId,
+            )!;
+            existing.src = cleanSrc;
+            existing.alt = input.alt.trim();
+            existing.caption = input.caption.trim();
+            existing.association = input.association;
+            existing.roomCategoryId =
+              input.association === "PROPERTY"
+                ? undefined
+                : input.roomCategoryId?.trim();
+            existing.roomNoLabel =
+              input.association === "ROOM"
+                ? input.roomNoLabel?.trim() || undefined
+                : undefined;
+            existing.isPublicApproved = input.isPublicApproved;
+            existing.isPublished = input.isPublished;
+            if (input.isCover) {
+              record.draft.gallery.forEach((item) => {
+                item.isCover = item.id === existing.id;
+              });
+            } else {
+              existing.isCover = false;
+            }
+            if (input.sortOrder !== undefined) {
+              existing.sortOrder = Math.max(1, input.sortOrder);
+            }
+            existing.updatedAtIso = now;
+          } else {
+            const newAsset: CmsGalleryAssetDto = {
+              id: generateRequestId("CMSIMG"),
+              propertyId: record.propertyId,
+              src: cleanSrc,
+              alt: input.alt.trim(),
+              caption: input.caption.trim(),
+              association: input.association,
+              roomCategoryId:
+                input.association === "PROPERTY"
+                  ? undefined
+                  : input.roomCategoryId?.trim(),
+              roomNoLabel:
+                input.association === "ROOM"
+                  ? input.roomNoLabel?.trim() || undefined
+                  : undefined,
+              isPublicApproved: input.isPublicApproved,
+              isCover: input.isCover,
+              sortOrder: input.sortOrder ?? record.draft.gallery.length + 1,
+              isPublished: input.isPublished,
+              width: 1200,
+              height: 900,
+              updatedAtIso: now,
+            };
+            if (newAsset.isCover) {
+              record.draft.gallery.forEach((item) => {
+                item.isCover = false;
+              });
+            }
+            record.draft.gallery.push(newAsset);
+          }
+
+          enforceCoverUniquenessAndOrder(record.draft.gallery);
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = now;
+          record.updatedBy = caller.actorLabel;
+
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "GALLERY",
+            action: "GALLERY_UPDATE",
+            summary: `${input.assetId ? "Updated" : "Added"} gallery asset "${input.caption.trim()}" (${input.association}).`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record.draft.gallery);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save gallery image due to a persistence failure. Changes were rolled back.",
+      );
     }
 
-    enforceCoverUniquenessAndOrder(record.draft.gallery);
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = now;
-    record.updatedBy = OWNER_ACTOR;
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "GALLERY",
-      action: "GALLERY_UPDATE",
-      summary: `${input.assetId ? "Updated" : "Added"} gallery asset "${input.caption.trim()}" (${input.association}).`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record.draft.gallery);
-    if (input.idempotencyKey) {
-      processedGalleryMutations.set(input.idempotencyKey, snapshot);
+    if (input.idempotencyKey && snapshot) {
+      cmsGalleryIdempotency.set(
+        caller,
+        "saveGalleryAsset",
+        idempScope,
+        input.idempotencyKey,
+        snapshot,
+      );
     }
-    return buildSuccess(snapshot);
+    return buildSuccess(snapshot!);
   }
 
   async reorderGalleryAssets(
     input: ReorderCmsGalleryInput,
   ): Promise<ApiResponse<CmsGalleryAssetDto[]>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedGalleryMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedGalleryMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
     }
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
+    const { caller, property } = auth;
 
-    const orderMap = new Map<string, number>();
-    input.orderedAssetIds.forEach((id, idx) => orderMap.set(id, idx + 1));
-
-    record.draft.gallery.forEach((img, idx) => {
-      img.sortOrder = orderMap.get(img.id) ?? input.orderedAssetIds.length + idx + 1;
-    });
-
-    enforceCoverUniquenessAndOrder(record.draft.gallery);
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "GALLERY",
-      action: "GALLERY_UPDATE",
-      summary: "Reordered property photo gallery assets (saved as draft).",
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record.draft.gallery);
     if (input.idempotencyKey) {
-      processedGalleryMutations.set(input.idempotencyKey, snapshot);
+      const cached = cmsGalleryIdempotency.get(
+        caller,
+        "reorderGalleryAssets",
+        property.id,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
-    return buildSuccess(snapshot);
+
+    let snapshot: CmsGalleryAssetDto[] | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const orderMap = new Map<string, number>();
+          input.orderedAssetIds.forEach((id, idx) => orderMap.set(id, idx + 1));
+
+          record.draft.gallery.forEach((img, idx) => {
+            img.sortOrder =
+              orderMap.get(img.id) ?? input.orderedAssetIds.length + idx + 1;
+          });
+
+          enforceCoverUniquenessAndOrder(record.draft.gallery);
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
+
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "GALLERY",
+            action: "GALLERY_UPDATE",
+            summary: "Reordered property photo gallery assets (saved as draft).",
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record.draft.gallery);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to reorder gallery images due to a persistence failure. Changes were rolled back.",
+      );
+    }
+
+    if (input.idempotencyKey && snapshot) {
+      cmsGalleryIdempotency.set(
+        caller,
+        "reorderGalleryAssets",
+        property.id,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async setGalleryCoverAsset(
     input: SetCmsGalleryCoverInput,
   ): Promise<ApiResponse<CmsGalleryAssetDto[]>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedGalleryMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedGalleryMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
     }
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.assetId}`;
 
-    const target = record.draft.gallery.find((img) => img.id === input.assetId);
-    if (!target) return buildError(404, "Gallery image not found.");
-    if (target.association !== "PROPERTY") {
+    if (input.idempotencyKey) {
+      const cached = cmsGalleryIdempotency.get(
+        caller,
+        "setGalleryCoverAsset",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
+    }
+
+    const preRecord = ensureOrgPropertyCmsRecord(
+      caller.orgId,
+      property,
+      caller.actorLabel,
+    );
+    const targetCheck = preRecord.draft.gallery.find(
+      (img) => img.id === input.assetId,
+    );
+    if (!targetCheck) return buildError(404, "Gallery image not found.");
+    if (targetCheck.association !== "PROPERTY") {
       return buildError(
         422,
         "Only property-level images can be set as the primary property cover.",
       );
     }
-    if (!target.isPublicApproved) {
+    if (!targetCheck.isPublicApproved) {
       return buildError(
         422,
         "Image must be marked as public-approved before becoming property cover.",
       );
     }
 
-    target.isPublished = true;
-    record.draft.gallery.forEach((img) => {
-      img.isCover = img.id === target.id;
-    });
-    enforceCoverUniquenessAndOrder(record.draft.gallery);
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
+    let snapshot: CmsGalleryAssetDto[] | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const target = record.draft.gallery.find(
+            (img) => img.id === input.assetId,
+          )!;
+          target.isPublished = true;
+          record.draft.gallery.forEach((img) => {
+            img.isCover = img.id === target.id;
+          });
+          enforceCoverUniquenessAndOrder(record.draft.gallery);
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "GALLERY",
-      action: "GALLERY_UPDATE",
-      summary: `Set "${target.caption}" as primary property cover image (saved as draft).`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record.draft.gallery);
-    if (input.idempotencyKey) {
-      processedGalleryMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "GALLERY",
+            action: "GALLERY_UPDATE",
+            summary: `Set "${target.caption}" as primary property cover image (saved as draft).`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record.draft.gallery);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to update gallery cover image due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsGalleryIdempotency.set(
+        caller,
+        "setGalleryCoverAsset",
+        idempScope,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async removeGalleryAsset(
     input: RemoveCmsGalleryAssetInput,
   ): Promise<ApiResponse<CmsGalleryAssetDto[]>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedGalleryMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedGalleryMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
     }
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.assetId}`;
 
-    const target = record.draft.gallery.find((img) => img.id === input.assetId);
-    if (!target) return buildError(404, "Gallery image not found.");
+    if (input.idempotencyKey) {
+      const cached = cmsGalleryIdempotency.get(
+        caller,
+        "removeGalleryAsset",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
+    }
 
-    const remainingPublishedPropertyImages = record.draft.gallery.filter(
+    const preRecord = ensureOrgPropertyCmsRecord(
+      caller.orgId,
+      property,
+      caller.actorLabel,
+    );
+    const targetCheck = preRecord.draft.gallery.find(
+      (img) => img.id === input.assetId,
+    );
+    if (!targetCheck) return buildError(404, "Gallery image not found.");
+
+    const remainingPublishedPropertyImages = preRecord.draft.gallery.filter(
       (img) =>
-        img.id !== target.id &&
+        img.id !== targetCheck.id &&
         img.association === "PROPERTY" &&
         img.isPublished &&
         img.isPublicApproved,
     );
 
     if (
-      target.association === "PROPERTY" &&
+      targetCheck.association === "PROPERTY" &&
       remainingPublishedPropertyImages.length === 0
     ) {
       return buildError(
@@ -796,33 +1292,83 @@ export class MockCmsRepository implements ICmsRepository {
       );
     }
 
-    record.draft.gallery = record.draft.gallery.filter((img) => img.id !== target.id);
-    enforceCoverUniquenessAndOrder(record.draft.gallery);
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
+    let snapshot: CmsGalleryAssetDto[] | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const target = record.draft.gallery.find(
+            (img) => img.id === input.assetId,
+          )!;
+          record.draft.gallery = record.draft.gallery.filter(
+            (img) => img.id !== target.id,
+          );
+          enforceCoverUniquenessAndOrder(record.draft.gallery);
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "GALLERY",
-      action: "GALLERY_UPDATE",
-      summary: `Removed gallery image "${target.caption}" from draft.`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record.draft.gallery);
-    if (input.idempotencyKey) {
-      processedGalleryMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "GALLERY",
+            action: "GALLERY_UPDATE",
+            summary: `Removed gallery image "${target.caption}" from draft.`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record.draft.gallery);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to remove gallery image due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsGalleryIdempotency.set(
+        caller,
+        "removeGalleryAsset",
+        idempScope,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async saveAmenitiesDraft(
     input: SaveCmsAmenitiesDraftInput,
   ): Promise<ApiResponse<CmsPropertyContentRecordDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedProfileMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedProfileMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+
+    if (input.idempotencyKey) {
+      const cached = cmsProfileIdempotency.get(
+        caller,
+        "saveAmenitiesDraft",
+        property.id,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -830,9 +1376,6 @@ export class MockCmsRepository implements ICmsRepository {
         "Unable to save amenities and facilities draft right now (simulated failure).",
       );
     }
-
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
 
     const validAmenityCodes = new Set(
       MOCK_PUBLIC_AMENITIES.filter((a) => a.isActive).map((a) => a.code),
@@ -848,49 +1391,100 @@ export class MockCmsRepository implements ICmsRepository {
       );
     }
 
-    record.draft.profile.amenityCodes = cleanedCodes;
-    record.draft.profile.amenityHighlights = Object.fromEntries(
-      Object.entries(input.amenityHighlights)
-        .filter(([code, text]) => validAmenityCodes.has(code) && text.trim().length > 0)
-        .map(([code, text]) => [code, text.trim()]),
-    );
-    record.draft.profile.featuredRoomCategoryIds = input.featuredRoomCategoryIds.filter(
-      (id) => record.draft.roomCategories.some((rc) => rc.id === id),
-    );
-    record.draft.profile.customRuleHighlights = input.customRuleHighlights
-      .filter((r) => r.title.trim().length > 0 && r.summary.trim().length > 0)
-      .map((r) => ({
-        id: r.id || generateRequestId("RULE"),
-        title: r.title.trim(),
-        summary: r.summary.trim(),
-        isPublished: r.isPublished,
-      }));
+    let snapshot: CmsPropertyContentRecordDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          record.draft.profile.amenityCodes = cleanedCodes;
+          record.draft.profile.amenityHighlights = Object.fromEntries(
+            Object.entries(input.amenityHighlights)
+              .filter(
+                ([code, text]) =>
+                  validAmenityCodes.has(code) && text.trim().length > 0,
+              )
+              .map(([code, text]) => [code, text.trim()]),
+          );
+          record.draft.profile.featuredRoomCategoryIds =
+            input.featuredRoomCategoryIds.filter((id) =>
+              record.draft.roomCategories.some((rc) => rc.id === id),
+            );
+          record.draft.profile.customRuleHighlights = input.customRuleHighlights
+            .filter(
+              (r) => r.title.trim().length > 0 && r.summary.trim().length > 0,
+            )
+            .map((r) => ({
+              id: r.id || generateRequestId("RULE"),
+              title: r.title.trim(),
+              summary: r.summary.trim(),
+              isPublished: r.isPublished,
+            }));
 
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "PROPERTY",
-      action: "SAVE_DRAFT",
-      summary: `Updated draft amenities (${cleanedCodes.length} active) & public facility highlights.`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record);
-    if (input.idempotencyKey) {
-      processedProfileMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "PROPERTY",
+            action: "SAVE_DRAFT",
+            summary: `Updated draft amenities (${cleanedCodes.length} active) & public facility highlights.`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save amenities draft due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsProfileIdempotency.set(
+        caller,
+        "saveAmenitiesDraft",
+        property.id,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async saveSeoDraft(
     input: SaveCmsSeoDraftInput,
   ): Promise<ApiResponse<CmsSeoMetadataDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedSeoMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedSeoMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+
+    if (input.idempotencyKey) {
+      const cached = cmsSeoIdempotency.get(
+        caller,
+        "saveSeoDraft",
+        property.id,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -898,9 +1492,6 @@ export class MockCmsRepository implements ICmsRepository {
         "Unable to save SEO metadata draft right now (simulated failure). Please retry.",
       );
     }
-
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
 
     const fieldErrors: Record<string, string[]> = {};
     if (input.metaTitle.trim().length < 10) {
@@ -923,43 +1514,90 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please fix highlighted SEO fields.", fieldErrors);
     }
 
-    // Preserve immutable canonical path derived from immutable property slug
-    record.draft.seo = {
-      ...record.draft.seo,
-      metaTitle: input.metaTitle.trim(),
-      metaDescription: input.metaDescription.trim(),
-      ogTitle: input.ogTitle.trim(),
-      ogDescription: input.ogDescription.trim(),
-      ogImageSrc: input.ogImageSrc.trim(),
-      canonicalPath: `/properties/${record.slug}`,
-      noIndex: input.noIndex,
-    };
+    let snapshot: CmsSeoMetadataDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          // Preserve immutable canonical path derived from immutable property slug
+          record.draft.seo = {
+            ...record.draft.seo,
+            metaTitle: input.metaTitle.trim(),
+            metaDescription: input.metaDescription.trim(),
+            ogTitle: input.ogTitle.trim(),
+            ogDescription: input.ogDescription.trim(),
+            ogImageSrc: input.ogImageSrc.trim(),
+            canonicalPath: `/properties/${record.slug}`,
+            noIndex: input.noIndex,
+          };
 
-    record.hasUnpublishedDraftChanges = true;
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
+          record.hasUnpublishedDraftChanges = true;
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "SEO",
-      action: "SAVE_DRAFT",
-      summary: `Saved SEO & Open Graph draft for ${record.slug} (${input.noIndex ? "noindex" : "indexable"}).`,
-    });
-    persistRuntimeCms();
-
-    const snapshot = cloneData(record.draft.seo);
-    if (input.idempotencyKey) {
-      processedSeoMutations.set(input.idempotencyKey, snapshot);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "SEO",
+            action: "SAVE_DRAFT",
+            summary: `Saved SEO & Open Graph draft for ${record.slug} (${input.noIndex ? "noindex" : "indexable"}).`,
+          });
+          persistRuntimeCms();
+          snapshot = cloneData(record.draft.seo);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to save SEO draft due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(snapshot);
+
+    if (input.idempotencyKey && snapshot) {
+      cmsSeoIdempotency.set(
+        caller,
+        "saveSeoDraft",
+        property.id,
+        input.idempotencyKey,
+        snapshot,
+      );
+    }
+    return buildSuccess(snapshot!);
   }
 
   async publishContent(
     input: PublishCmsContentInput,
   ): Promise<ApiResponse<OwnerCmsWorkspaceDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedWorkspaceMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedWorkspaceMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+    const scope = input.scope ?? "ALL";
+    const idempScope = `${property.id}:${scope}`;
+
+    if (input.idempotencyKey) {
+      const cached = cmsWorkspaceIdempotency.get(
+        caller,
+        "publishContent",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -968,12 +1606,13 @@ export class MockCmsRepository implements ICmsRepository {
       );
     }
 
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
-
-    const homepageRecord = getCmsHomepageForOrg(record.orgId);
-    const scope = input.scope ?? "ALL";
-    const readiness = computeReadinessChecks(record, homepageRecord);
+    const preRecord = ensureOrgPropertyCmsRecord(
+      caller.orgId,
+      property,
+      caller.actorLabel,
+    );
+    const preHomepage = getCmsHomepageForOrg(caller.orgId);
+    const readiness = computeReadinessChecks(preRecord, preHomepage);
     const failedRequired = readiness.filter((item) => {
       if (scope === "HOMEPAGE") return item.id === "ready_hero";
       if (scope === "PROPERTY") return item.id !== "ready_hero";
@@ -988,47 +1627,93 @@ export class MockCmsRepository implements ICmsRepository {
     }
 
     const now = new Date().toISOString();
+    let workspace: OwnerCmsWorkspaceDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
 
-    if (scope === "HOMEPAGE" || scope === "ALL") {
-      homepageRecord.published = cloneData(homepageRecord.draft);
-      homepageRecord.seoPublished = cloneData(homepageRecord.seoDraft);
-      homepageRecord.publicationStatus = "PUBLISHED";
-      homepageRecord.hasUnpublishedDraftChanges = false;
-      homepageRecord.lastPublishedAtIso = now;
-      homepageRecord.updatedBy = OWNER_ACTOR;
+          if (scope === "HOMEPAGE" || scope === "ALL") {
+            homepageRecord.published = cloneData(homepageRecord.draft);
+            homepageRecord.seoPublished = cloneData(homepageRecord.seoDraft);
+            homepageRecord.publicationStatus = "PUBLISHED";
+            homepageRecord.hasUnpublishedDraftChanges = false;
+            homepageRecord.lastPublishedAtIso = now;
+            homepageRecord.updatedBy = caller.actorLabel;
+          }
+
+          if (scope === "PROPERTY" || scope === "ALL") {
+            syncRoomCategoryOperationalMetrics(record);
+            enforceCoverUniquenessAndOrder(record.draft.gallery);
+            record.published = cloneData(record.draft);
+            record.publicationStatus = "PUBLISHED";
+            record.hasUnpublishedDraftChanges = false;
+            record.lastPublishedAtIso = now;
+            record.updatedBy = caller.actorLabel;
+          }
+
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "PUBLICATION",
+            action: "PUBLISH",
+            summary: `Published ${scope.toLowerCase()} CMS updates for ${record.draft.profile.displayName}${input.reason?.trim() ? ` (${input.reason.trim()})` : ""}.`,
+          });
+          persistRuntimeCms();
+          workspace = buildWorkspaceSnapshot(caller, property);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to publish CMS content due to a persistence failure. Changes were rolled back.",
+      );
     }
 
-    if (scope === "PROPERTY" || scope === "ALL") {
-      syncRoomCategoryOperationalMetrics(record);
-      enforceCoverUniquenessAndOrder(record.draft.gallery);
-      record.published = cloneData(record.draft);
-      record.publicationStatus = "PUBLISHED";
-      record.hasUnpublishedDraftChanges = false;
-      record.lastPublishedAtIso = now;
-      record.updatedBy = OWNER_ACTOR;
+    if (input.idempotencyKey && workspace) {
+      cmsWorkspaceIdempotency.set(
+        caller,
+        "publishContent",
+        idempScope,
+        input.idempotencyKey,
+        workspace,
+      );
     }
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "PUBLICATION",
-      action: "PUBLISH",
-      summary: `Published ${scope.toLowerCase()} CMS updates for ${record.draft.profile.displayName}${input.reason?.trim() ? ` (${input.reason.trim()})` : ""}.`,
-    });
-    persistRuntimeCms();
-
-    const workspace = buildWorkspaceSnapshot(input.propertyId)!;
-    if (input.idempotencyKey) {
-      processedWorkspaceMutations.set(input.idempotencyKey, workspace);
-    }
-    return buildSuccess(workspace);
+    return buildSuccess(workspace!);
   }
 
   async unpublishProperty(
     input: UnpublishCmsPropertyInput,
   ): Promise<ApiResponse<OwnerCmsWorkspaceDto>> {
     hydrateRuntimeStore();
-    if (input.idempotencyKey && processedWorkspaceMutations.has(input.idempotencyKey)) {
-      return buildSuccess(processedWorkspaceMutations.get(input.idempotencyKey)!);
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
+
+    if (input.idempotencyKey) {
+      const cached = cmsWorkspaceIdempotency.get(
+        caller,
+        "unpublishProperty",
+        property.id,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached);
+      }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
       return buildError(
@@ -1037,62 +1722,117 @@ export class MockCmsRepository implements ICmsRepository {
       );
     }
 
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
+    let workspace: OwnerCmsWorkspaceDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          // Hide public listing cleanly without altering operational rooms, beds, bookings, residents, or Prompt 23 settings.
+          record.publicationStatus = "UNPUBLISHED";
+          record.lastSavedAtIso = new Date().toISOString();
+          record.updatedBy = caller.actorLabel;
 
-    // Hide public listing cleanly without altering operational rooms, beds, bookings, residents, or Prompt 23 settings.
-    record.publicationStatus = "UNPUBLISHED";
-    record.lastSavedAtIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR;
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "PUBLICATION",
-      action: "UNPUBLISH",
-      summary: `Unpublished ${record.draft.profile.displayName} from public discovery${input.reason?.trim() ? ` (${input.reason.trim()})` : ""}. Operational rooms & residents untouched.`,
-    });
-    persistRuntimeCms();
-
-    const workspace = buildWorkspaceSnapshot(input.propertyId)!;
-    if (input.idempotencyKey) {
-      processedWorkspaceMutations.set(input.idempotencyKey, workspace);
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "PUBLICATION",
+            action: "UNPUBLISH",
+            summary: `Unpublished ${record.draft.profile.displayName} from public discovery${input.reason?.trim() ? ` (${input.reason.trim()})` : ""}. Operational rooms & residents untouched.`,
+          });
+          persistRuntimeCms();
+          workspace = buildWorkspaceSnapshot(caller, property);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to unpublish listing due to a persistence failure. Changes were rolled back.",
+      );
     }
-    return buildSuccess(workspace);
+
+    if (input.idempotencyKey && workspace) {
+      cmsWorkspaceIdempotency.set(
+        caller,
+        "unpublishProperty",
+        property.id,
+        input.idempotencyKey,
+        workspace,
+      );
+    }
+    return buildSuccess(workspace!);
   }
 
   async discardDraftChanges(
     input: DiscardCmsDraftInput,
   ): Promise<ApiResponse<OwnerCmsWorkspaceDto>> {
     hydrateRuntimeStore();
-    const record = runtimeCmsProperties.find((c) => c.propertyId === input.propertyId);
-    if (!record) return buildError(404, "Property CMS record not found.");
-
+    const auth = authorizeCmsAccess(input.propertyId);
+    if (!auth.ok || !auth.property) {
+      return buildError(
+        auth.ok ? 403 : auth.status,
+        auth.ok ? "Unable to verify authorized property context." : auth.message,
+      );
+    }
+    const { caller, property } = auth;
     const scope = input.scope ?? "ALL";
     const now = new Date().toISOString();
 
-    const homepageRecord = getCmsHomepageForOrg(record.orgId);
-    if (scope === "HOMEPAGE" || scope === "ALL") {
-      homepageRecord.draft = cloneData(homepageRecord.published);
-      homepageRecord.seoDraft = cloneData(homepageRecord.seoPublished);
-      homepageRecord.hasUnpublishedDraftChanges = false;
-      homepageRecord.lastSavedAtIso = now;
+    let workspace: OwnerCmsWorkspaceDto | undefined;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotRecordStore(runtimeCmsHomepageByOrg),
+          snapshotArrayStore(runtimeCmsProperties),
+          snapshotArrayStore(runtimeCmsAuditLog),
+        ],
+        () => {
+          const record = ensureOrgPropertyCmsRecord(
+            caller.orgId,
+            property,
+            caller.actorLabel,
+          );
+          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
+
+          if (scope === "HOMEPAGE" || scope === "ALL") {
+            homepageRecord.draft = cloneData(homepageRecord.published);
+            homepageRecord.seoDraft = cloneData(homepageRecord.seoPublished);
+            homepageRecord.hasUnpublishedDraftChanges = false;
+            homepageRecord.lastSavedAtIso = now;
+            homepageRecord.updatedBy = caller.actorLabel;
+          }
+
+          if ((scope === "PROPERTY" || scope === "ALL") && record.published) {
+            record.draft = cloneData(record.published);
+            record.hasUnpublishedDraftChanges = false;
+            record.lastSavedAtIso = now;
+            record.updatedBy = caller.actorLabel;
+          }
+
+          appendCmsAudit(caller, {
+            propertyId: record.propertyId,
+            scope: "PUBLICATION",
+            action: "DISCARD_DRAFT",
+            summary: `Discarded unpublished ${scope.toLowerCase()} draft changes for ${record.draft.profile.displayName}.`,
+          });
+          persistRuntimeCms();
+          workspace = buildWorkspaceSnapshot(caller, property);
+        },
+      );
+    } catch {
+      return buildError(
+        500,
+        "Unable to discard CMS draft changes due to a persistence failure. Changes were rolled back.",
+      );
     }
 
-    if ((scope === "PROPERTY" || scope === "ALL") && record.published) {
-      record.draft = cloneData(record.published);
-      record.hasUnpublishedDraftChanges = false;
-      record.lastSavedAtIso = now;
-    }
-
-    appendCmsAudit({
-      propertyId: record.propertyId,
-      scope: "PUBLICATION",
-      action: "DISCARD_DRAFT",
-      summary: `Discarded unpublished ${scope.toLowerCase()} draft changes for ${record.draft.profile.displayName}.`,
-    });
-    persistRuntimeCms();
-
-    const workspace = buildWorkspaceSnapshot(input.propertyId)!;
-    return buildSuccess(workspace);
+    return buildSuccess(workspace!);
   }
 }

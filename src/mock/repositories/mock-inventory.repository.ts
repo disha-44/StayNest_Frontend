@@ -9,33 +9,121 @@ import {
   getTodayIsoDate,
   isValidCalendarIsoDate,
 } from "@/lib/validations/public-search";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   hydrateRuntimeStore,
   persistRuntimeInventory,
   runtimeInventoryItems,
   runtimeInventoryTransactions,
-  runtimeMasters,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IInventoryRepository } from "@/mock/repositories/interfaces";
-import type { ApiResponse } from "@/types/api";
+import {
+  executeWithStoreRollback,
+  listOrgScopedMasters,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
+import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
   DynamicMasterOptionDto,
   OwnerInventoryItemDto,
   OwnerInventoryListResultDto,
   OwnerInventoryQueryParams,
   OwnerInventoryTransactionDto,
+  PropertySummaryDto,
   RecordStockAdjustmentInput,
   RecordStockInInput,
   RecordStockOutInput,
   SaveOwnerInventoryItemInput,
 } from "@/types/entities";
 
-const processedItemMutations = new Map<string, OwnerInventoryItemDto>();
-const processedTransactionMutations = new Map<
-  string,
-  { item: OwnerInventoryItemDto; transaction: OwnerInventoryTransactionDto }
->();
+const itemMutationIdempotency =
+  new TenantIdempotencyCache<OwnerInventoryItemDto>();
+const transactionMutationIdempotency = new TenantIdempotencyCache<{
+  item: OwnerInventoryItemDto;
+  transaction: OwnerInventoryTransactionDto;
+}>();
+
+type InventoryAccessMode = "VIEW_OR_ISSUE" | "MANAGE_STOCK_OR_ITEMS";
+
+function authorizeInventoryAccess(
+  propertyId: string,
+  mode: InventoryAccessMode,
+):
+  | {
+      ok: true;
+      caller: VerifiedCallerContext;
+      property: PropertySummaryDto;
+    }
+  | { ok: false; status: SupportedHttpErrorStatus; message: string } {
+  const allowedRoles =
+    mode === "VIEW_OR_ISSUE"
+      ? ([
+          "ORG_OWNER",
+          "ORG_ADMIN",
+          "PROPERTY_MANAGER",
+          "STOREKEEPER",
+          "HOUSEKEEPING",
+        ] as const)
+      : ([
+          "ORG_OWNER",
+          "ORG_ADMIN",
+          "PROPERTY_MANAGER",
+          "STOREKEEPER",
+        ] as const);
+
+  const access = requireOwnerOrStaffAccess({
+    propertyId,
+    requiredPermission: "stock.issue",
+    allowedRoles: [...allowedRoles],
+  });
+  if (!access.ok || !access.data.property) {
+    return {
+      ok: false,
+      status: access.ok ? 403 : access.status,
+      message: access.ok
+        ? "Unable to verify authorized property context."
+        : access.message,
+    };
+  }
+  return {
+    ok: true,
+    caller: access.data.caller,
+    property: access.data.property,
+  };
+}
+
+function getActiveInventoryCategoryMasters(
+  orgId: string,
+): DynamicMasterOptionDto[] {
+  return listOrgScopedMasters(orgId, "INVENTORY_CATEGORY", true);
+}
+
+function resolveAuthorizedInventoryItem(
+  caller: VerifiedCallerContext,
+  propertyId: string,
+  itemId: string,
+):
+  | { ok: true; item: OwnerInventoryItemDto }
+  | { ok: false; status: SupportedHttpErrorStatus; message: string } {
+  const scoped = runtimeInventoryItems.find(
+    (i) =>
+      i.orgId === caller.orgId &&
+      i.propertyId === propertyId &&
+      i.id === itemId,
+  );
+  if (!scoped) {
+    return {
+      ok: false,
+      status: 404,
+      message: `Inventory item "${itemId}" was not found for this property.`,
+    };
+  }
+  return { ok: true, item: scoped };
+}
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -57,16 +145,9 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveInventoryCategoryMasters(
-  orgId = "org_sunrise_01",
-): DynamicMasterOptionDto[] {
-  return runtimeMasters.filter(
-    (m) => m.orgId === orgId && m.group === "INVENTORY_CATEGORY" && m.isActive,
-  ).sort((a, b) => a.sortOrder - b.sortOrder);
-}
-
-function generateTransactionRef(): string {
+function generateTransactionRef(orgId: string): string {
   const existingNums = runtimeInventoryTransactions
+    .filter((tx) => tx.orgId === orgId)
     .map((tx) => {
       const match = tx.transactionRef.match(/MOV-\d{4}-(\d+)/);
       return match ? Number(match[1]) : 1000;
@@ -74,17 +155,29 @@ function generateTransactionRef(): string {
     .filter((n) => !Number.isNaN(n));
   let candidate = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 2007;
   let ref = `MOV-2026-${candidate}`;
-  while (runtimeInventoryTransactions.some((t) => t.transactionRef === ref)) {
+  while (
+    runtimeInventoryTransactions.some(
+      (t) => t.orgId === orgId && t.transactionRef === ref,
+    )
+  ) {
     candidate += 1;
     ref = `MOV-2026-${candidate}`;
   }
   return ref;
 }
 
-function generateDefaultSku(propertyId: string): string {
-  const prefix = propertyId === "prop_newtown_02" ? "INV-NWT-" : "INV-SLK-";
+function generateDefaultSku(orgId: string, property: PropertySummaryDto): string {
+  const codeSegments = property.code
+    .toUpperCase()
+    .split(/[^A-Z0-9]+/)
+    .filter((seg) => seg.length > 0 && seg !== "SN" && !/^\d+$/.test(seg));
+  const seg =
+    codeSegments[0] ??
+    (property.code.replace(/[^A-Z0-9]/gi, "").toUpperCase().slice(0, 3) ||
+      "INV");
+  const prefix = `INV-${seg}-`;
   const nums = runtimeInventoryItems
-    .filter((i) => i.sku.startsWith(prefix))
+    .filter((i) => i.orgId === orgId && i.sku.startsWith(prefix))
     .map((i) => {
       const m = i.sku.match(/(\d+)$/);
       return m ? Number(m[1]) : 0;
@@ -92,7 +185,10 @@ function generateDefaultSku(propertyId: string): string {
   let nextNum = nums.length > 0 ? Math.max(...nums) + 1 : 1;
   let sku = `${prefix}${String(nextNum).padStart(3, "0")}`;
   while (
-    runtimeInventoryItems.some((i) => i.sku.toLowerCase() === sku.toLowerCase())
+    runtimeInventoryItems.some(
+      (i) =>
+        i.orgId === orgId && i.sku.toLowerCase() === sku.toLowerCase(),
+    )
   ) {
     nextNum += 1;
     sku = `${prefix}${String(nextNum).padStart(3, "0")}`;
@@ -107,7 +203,10 @@ function generateDefaultSku(propertyId: string): string {
  */
 function syncItemFromLedger(item: OwnerInventoryItemDto): OwnerInventoryItemDto {
   const txs = runtimeInventoryTransactions.filter(
-    (t) => t.itemId === item.id && t.propertyId === item.propertyId,
+    (t) =>
+      t.orgId === item.orgId &&
+      t.itemId === item.id &&
+      t.propertyId === item.propertyId,
   );
   const ledgerBalance = txs.reduce((acc, tx) => acc + tx.quantityDelta, 0);
   const clampedBalance = Math.max(0, Number(ledgerBalance.toFixed(2)));
@@ -126,19 +225,20 @@ export class MockInventoryRepository implements IInventoryRepository {
   ): Promise<ApiResponse<OwnerInventoryListResultDto>> {
     hydrateRuntimeStore();
 
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const auth = authorizeInventoryAccess(params.propertyId, "VIEW_OR_ISSUE");
+    if (!auth.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: `Property "${params.propertyId}" was not found.`,
-        }),
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
         requestId: generateRequestId("INV"),
       };
     }
 
+    const { caller, property } = auth;
     const scopedItems = runtimeInventoryItems
-      .filter((i) => i.propertyId === params.propertyId)
+      .filter(
+        (i) => i.orgId === caller.orgId && i.propertyId === property.id,
+      )
       .map(syncItemFromLedger);
 
     const activeItems = scopedItems.filter((i) => i.itemStatus === "ACTIVE");
@@ -220,7 +320,7 @@ export class MockInventoryRepository implements IInventoryRepository {
 
     // Property-scoped Stock Movement History with filters
     let scopedTransactions = runtimeInventoryTransactions.filter(
-      (t) => t.propertyId === params.propertyId,
+      (t) => t.orgId === caller.orgId && t.propertyId === property.id,
     );
 
     if (params.txItemId && params.txItemId !== "ALL") {
@@ -264,11 +364,12 @@ export class MockInventoryRepository implements IInventoryRepository {
         allPropertyItems,
         transactions: scopedTransactions,
         summary,
-        categoryOptions: getActiveInventoryCategoryMasters(),
+        categoryOptions: getActiveInventoryCategoryMasters(caller.orgId),
       }),
       meta: {
         source: "mock",
         timestamp: new Date().toISOString(),
+        orgId: caller.orgId,
         propertyId: property.id,
         pagination: {
           page: currentPage,
@@ -294,28 +395,49 @@ export class MockInventoryRepository implements IInventoryRepository {
   > {
     hydrateRuntimeStore();
 
-    const item = runtimeInventoryItems.find(
-      (i) => i.id === itemId && i.propertyId === propertyId,
-    );
-    if (!item) {
+    const auth = authorizeInventoryAccess(propertyId, "VIEW_OR_ISSUE");
+    if (!auth.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: `Inventory item "${itemId}" was not found for this property.`,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("INV"),
+      };
+    }
+    const { caller, property } = auth;
+
+    const resolved = resolveAuthorizedInventoryItem(
+      caller,
+      property.id,
+      itemId,
+    );
+    if (!resolved.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(resolved.status, {
+          message: resolved.message,
         }),
         requestId: generateRequestId("INV"),
       };
     }
+    const item = resolved.item;
 
     syncItemFromLedger(item);
     const transactions = runtimeInventoryTransactions
-      .filter((t) => t.itemId === item.id && t.propertyId === propertyId)
+      .filter(
+        (t) =>
+          t.orgId === caller.orgId &&
+          t.itemId === item.id &&
+          t.propertyId === property.id,
+      )
       .sort((a, b) => {
         const d = b.transactionDate.localeCompare(a.transactionDate);
         return d !== 0 ? d : b.createdAtIso.localeCompare(a.createdAtIso);
       });
 
-    return buildSuccess({ item, transactions }, { propertyId });
+    return buildSuccess(
+      { item, transactions },
+      { propertyId: property.id, orgId: caller.orgId },
+    );
   }
 
   async saveOwnerInventoryItem(
@@ -323,12 +445,34 @@ export class MockInventoryRepository implements IInventoryRepository {
   ): Promise<ApiResponse<OwnerInventoryItemDto>> {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedItemMutations.has(input.idempotencyKey)
-    ) {
-      const cached = processedItemMutations.get(input.idempotencyKey)!;
-      return buildSuccess(cached, { idempotentReplay: true });
+    const auth = authorizeInventoryAccess(
+      input.propertyId,
+      "MANAGE_STOCK_OR_ITEMS",
+    );
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("INV"),
+      };
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.id ?? "new"}`;
+
+    if (input.idempotencyKey) {
+      const cached = itemMutationIdempotency.get(
+        caller,
+        "saveOwnerInventoryItem",
+        idempScope,
+        input.idempotencyKey,
+      );
+      if (cached) {
+        return buildSuccess(cached, {
+          idempotentReplay: true,
+          orgId: caller.orgId,
+          propertyId: property.id,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -343,12 +487,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     }
 
     const fieldErrors: Record<string, string[]> = {};
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      fieldErrors.propertyId = ["Assigned property does not exist."];
-    }
-
-    const categoryMasters = getActiveInventoryCategoryMasters();
+    const categoryMasters = getActiveInventoryCategoryMasters(caller.orgId);
     const matchedCategory = categoryMasters.find(
       (c) => c.code === input.categoryCode,
     );
@@ -361,7 +500,9 @@ export class MockInventoryRepository implements IInventoryRepository {
       fieldErrors.name = ["Item name is required (at least 2 characters)."];
     }
 
-    const rawSku = input.sku?.trim().toUpperCase() || generateDefaultSku(input.propertyId);
+    const rawSku =
+      input.sku?.trim().toUpperCase() ||
+      generateDefaultSku(caller.orgId, property);
     if (!/^[A-Z0-9-]{2,32}$/.test(rawSku)) {
       fieldErrors.sku = [
         "SKU must be 2–32 characters using letters, numbers, or hyphens.",
@@ -386,21 +527,23 @@ export class MockInventoryRepository implements IInventoryRepository {
       }
     }
 
-    if (Object.keys(fieldErrors).length > 0 || !property || !matchedCategory) {
+    if (Object.keys(fieldErrors).length > 0 || !matchedCategory) {
       return {
         success: false,
         error: createApiErrorDetail(400, {
-          message: !property
-            ? `Property "${input.propertyId}" was not found.`
-            : "Please fix the highlighted inventory fields.",
+          message: "Please fix the highlighted inventory fields.",
           fieldErrors,
         }),
         requestId: generateRequestId("INV"),
       };
     }
 
+    // SKU uniqueness is enforced within the caller's organization, allowing independent orgs to reuse SKUs.
     const duplicateSku = runtimeInventoryItems.find(
-      (i) => i.sku.toLowerCase() === rawSku.toLowerCase() && i.id !== input.id,
+      (i) =>
+        i.orgId === caller.orgId &&
+        i.sku.toLowerCase() === rawSku.toLowerCase() &&
+        i.id !== input.id,
     );
     if (duplicateSku) {
       return {
@@ -419,18 +562,21 @@ export class MockInventoryRepository implements IInventoryRepository {
     const nowIso = new Date().toISOString();
 
     if (input.id) {
-      const existing = runtimeInventoryItems.find(
-        (i) => i.id === input.id && i.propertyId === input.propertyId,
+      const resolved = resolveAuthorizedInventoryItem(
+        caller,
+        property.id,
+        input.id,
       );
-      if (!existing) {
+      if (!resolved.ok) {
         return {
           success: false,
-          error: createApiErrorDetail(404, {
-            message: `Inventory item "${input.id}" was not found in this property.`,
+          error: createApiErrorDetail(resolved.status, {
+            message: resolved.message,
           }),
           requestId: generateRequestId("INV"),
         };
       }
+      const existing = resolved.item;
 
       syncItemFromLedger(existing);
 
@@ -450,28 +596,60 @@ export class MockInventoryRepository implements IInventoryRepository {
         };
       }
 
-      // Ordinary item editing NEVER silently mutates currentStock or creates transactions!
-      existing.name = name;
-      existing.categoryCode = matchedCategory.code;
-      existing.categoryLabel = matchedCategory.label;
-      existing.description = input.description?.trim() || undefined;
-      existing.unitCode = unitMeta.code;
-      existing.unitLabel = unitMeta.label;
-      existing.unitShortLabel = unitMeta.shortLabel;
-      existing.reorderLevel = Math.round(input.reorderLevel);
-      existing.unitCost =
-        input.unitCost !== undefined ? Math.round(input.unitCost) : undefined;
-      existing.supplierReference = input.supplierReference?.trim() || undefined;
-      existing.itemStatus = input.itemStatus ?? existing.itemStatus;
-      existing.updatedAtIso = nowIso;
+      try {
+        executeWithStoreRollback(
+          [
+            snapshotArrayStore(runtimeInventoryItems),
+            snapshotArrayStore(runtimeInventoryTransactions),
+          ],
+          () => {
+            // Ordinary item editing NEVER silently mutates currentStock or creates transactions.
+            existing.name = name;
+            existing.sku = rawSku;
+            existing.categoryCode = matchedCategory.code;
+            existing.categoryLabel = matchedCategory.label;
+            existing.description = input.description?.trim() || undefined;
+            existing.unitCode = unitMeta.code;
+            existing.unitLabel = unitMeta.label;
+            existing.unitShortLabel = unitMeta.shortLabel;
+            existing.reorderLevel = Math.round(input.reorderLevel);
+            existing.unitCost =
+              input.unitCost !== undefined
+                ? Math.round(input.unitCost)
+                : undefined;
+            existing.supplierReference =
+              input.supplierReference?.trim() || undefined;
+            existing.itemStatus = input.itemStatus ?? existing.itemStatus;
+            existing.updatedAtIso = nowIso;
 
-      syncItemFromLedger(existing);
+            syncItemFromLedger(existing);
+            persistRuntimeInventory();
+          },
+        );
+      } catch {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              "Unable to save inventory item due to a persistence failure. Changes were rolled back.",
+          }),
+          requestId: generateRequestId("INV"),
+        };
+      }
 
       if (input.idempotencyKey) {
-        processedItemMutations.set(input.idempotencyKey, cloneData(existing));
+        itemMutationIdempotency.set(
+          caller,
+          "saveOwnerInventoryItem",
+          idempScope,
+          input.idempotencyKey,
+          cloneData(existing),
+        );
       }
-      persistRuntimeInventory();
-      return buildSuccess(existing, { propertyId: property.id });
+      return buildSuccess(existing, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
     }
 
     // Create new item + record OPENING ledger transaction atomically
@@ -480,7 +658,7 @@ export class MockInventoryRepository implements IInventoryRepository {
     const newItem: OwnerInventoryItemDto = {
       id: newItemId,
       sku: rawSku,
-      orgId: property.orgId,
+      orgId: caller.orgId,
       name,
       categoryCode: matchedCategory.code,
       categoryLabel: matchedCategory.label,
@@ -507,8 +685,8 @@ export class MockInventoryRepository implements IInventoryRepository {
 
     const openingTx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
-      transactionRef: generateTransactionRef(),
-      orgId: property.orgId,
+      transactionRef: generateTransactionRef(caller.orgId),
+      orgId: caller.orgId,
       itemId: newItem.id,
       itemSku: newItem.sku,
       itemName: newItem.name,
@@ -525,21 +703,49 @@ export class MockInventoryRepository implements IInventoryRepository {
           ? "Opening stock recorded on item creation"
           : "Item initialized with zero opening balance",
       supplierReference: newItem.supplierReference,
-      actorLabel: "Vikram Chatterjee (Owner)",
+      actorLabel: caller.actorLabel,
       createdAtIso: nowIso,
       isDemoMock: true,
     };
 
-    runtimeInventoryItems.unshift(newItem);
-    runtimeInventoryTransactions.unshift(openingTx);
-    syncItemFromLedger(newItem);
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeInventoryItems),
+          snapshotArrayStore(runtimeInventoryTransactions),
+        ],
+        () => {
+          runtimeInventoryItems.unshift(newItem);
+          runtimeInventoryTransactions.unshift(openingTx);
+          syncItemFromLedger(newItem);
+          persistRuntimeInventory();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to create inventory item due to a persistence failure. Changes were rolled back.",
+        }),
+        requestId: generateRequestId("INV"),
+      };
+    }
 
     if (input.idempotencyKey) {
-      processedItemMutations.set(input.idempotencyKey, cloneData(newItem));
+      itemMutationIdempotency.set(
+        caller,
+        "saveOwnerInventoryItem",
+        idempScope,
+        input.idempotencyKey,
+        cloneData(newItem),
+      );
     }
-    persistRuntimeInventory();
 
-    return buildSuccess(newItem, { propertyId: property.id });
+    return buildSuccess(newItem, {
+      propertyId: property.id,
+      orgId: caller.orgId,
+    });
   }
 
   async recordStockIn(
@@ -552,14 +758,34 @@ export class MockInventoryRepository implements IInventoryRepository {
   > {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedTransactionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedTransactionMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
+    const auth = authorizeInventoryAccess(
+      input.propertyId,
+      "MANAGE_STOCK_OR_ITEMS",
+    );
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("INV"),
+      };
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.itemId}`;
+
+    if (input.idempotencyKey) {
+      const cached = transactionMutationIdempotency.get(
+        caller,
+        "recordStockIn",
+        idempScope,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          idempotentReplay: true,
+          orgId: caller.orgId,
+          propertyId: property.id,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -573,19 +799,21 @@ export class MockInventoryRepository implements IInventoryRepository {
       };
     }
 
-    const item = runtimeInventoryItems.find(
-      (i) => i.id === input.itemId && i.propertyId === input.propertyId,
+    const resolved = resolveAuthorizedInventoryItem(
+      caller,
+      property.id,
+      input.itemId,
     );
-    if (!item) {
+    if (!resolved.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message:
-            "Selected inventory item does not belong to the active property.",
+        error: createApiErrorDetail(resolved.status, {
+          message: resolved.message,
         }),
         requestId: generateRequestId("INV"),
       };
     }
+    const item = resolved.item;
 
     if (item.itemStatus !== "ACTIVE") {
       return {
@@ -631,8 +859,8 @@ export class MockInventoryRepository implements IInventoryRepository {
 
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
-      transactionRef: generateTransactionRef(),
-      orgId: item.orgId,
+      transactionRef: generateTransactionRef(caller.orgId),
+      orgId: caller.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,
@@ -648,22 +876,50 @@ export class MockInventoryRepository implements IInventoryRepository {
       supplierReference:
         input.supplierReference?.trim() || item.supplierReference || undefined,
       notes: input.notes?.trim() || undefined,
-      actorLabel: "Vikram Chatterjee (Owner)",
+      actorLabel: caller.actorLabel,
       createdAtIso: nowIso,
       isDemoMock: true,
     };
 
-    runtimeInventoryTransactions.unshift(tx);
-    syncItemFromLedger(item);
-    item.updatedAtIso = nowIso;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeInventoryItems),
+          snapshotArrayStore(runtimeInventoryTransactions),
+        ],
+        () => {
+          runtimeInventoryTransactions.unshift(tx);
+          syncItemFromLedger(item);
+          item.updatedAtIso = nowIso;
+          persistRuntimeInventory();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to record stock-in due to a persistence failure. Changes were rolled back.",
+        }),
+        requestId: generateRequestId("INV"),
+      };
+    }
 
     const payload = { item, transaction: tx };
     if (input.idempotencyKey) {
-      processedTransactionMutations.set(input.idempotencyKey, cloneData(payload));
+      transactionMutationIdempotency.set(
+        caller,
+        "recordStockIn",
+        idempScope,
+        input.idempotencyKey,
+        cloneData(payload),
+      );
     }
-    persistRuntimeInventory();
 
-    return buildSuccess(payload, { propertyId: item.propertyId });
+    return buildSuccess(payload, {
+      propertyId: item.propertyId,
+      orgId: caller.orgId,
+    });
   }
 
   async recordStockOut(
@@ -676,14 +932,31 @@ export class MockInventoryRepository implements IInventoryRepository {
   > {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedTransactionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedTransactionMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
+    const auth = authorizeInventoryAccess(input.propertyId, "VIEW_OR_ISSUE");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("INV"),
+      };
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.itemId}`;
+
+    if (input.idempotencyKey) {
+      const cached = transactionMutationIdempotency.get(
+        caller,
+        "recordStockOut",
+        idempScope,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          idempotentReplay: true,
+          orgId: caller.orgId,
+          propertyId: property.id,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -697,19 +970,21 @@ export class MockInventoryRepository implements IInventoryRepository {
       };
     }
 
-    const item = runtimeInventoryItems.find(
-      (i) => i.id === input.itemId && i.propertyId === input.propertyId,
+    const resolved = resolveAuthorizedInventoryItem(
+      caller,
+      property.id,
+      input.itemId,
     );
-    if (!item) {
+    if (!resolved.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message:
-            "Selected inventory item does not belong to the active property.",
+        error: createApiErrorDetail(resolved.status, {
+          message: resolved.message,
         }),
         requestId: generateRequestId("INV"),
       };
     }
+    const item = resolved.item;
 
     if (item.itemStatus !== "ACTIVE") {
       return {
@@ -772,8 +1047,8 @@ export class MockInventoryRepository implements IInventoryRepository {
 
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
-      transactionRef: generateTransactionRef(),
-      orgId: item.orgId,
+      transactionRef: generateTransactionRef(caller.orgId),
+      orgId: caller.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,
@@ -789,22 +1064,50 @@ export class MockInventoryRepository implements IInventoryRepository {
       purposeLabel,
       referenceNo: input.referenceNo?.trim() || undefined,
       notes: input.notes?.trim() || undefined,
-      actorLabel: "Vikram Chatterjee (Owner)",
+      actorLabel: caller.actorLabel,
       createdAtIso: nowIso,
       isDemoMock: true,
     };
 
-    runtimeInventoryTransactions.unshift(tx);
-    syncItemFromLedger(item);
-    item.updatedAtIso = nowIso;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeInventoryItems),
+          snapshotArrayStore(runtimeInventoryTransactions),
+        ],
+        () => {
+          runtimeInventoryTransactions.unshift(tx);
+          syncItemFromLedger(item);
+          item.updatedAtIso = nowIso;
+          persistRuntimeInventory();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to record stock-out due to a persistence failure. Changes were rolled back.",
+        }),
+        requestId: generateRequestId("INV"),
+      };
+    }
 
     const payload = { item, transaction: tx };
     if (input.idempotencyKey) {
-      processedTransactionMutations.set(input.idempotencyKey, cloneData(payload));
+      transactionMutationIdempotency.set(
+        caller,
+        "recordStockOut",
+        idempScope,
+        input.idempotencyKey,
+        cloneData(payload),
+      );
     }
-    persistRuntimeInventory();
 
-    return buildSuccess(payload, { propertyId: item.propertyId });
+    return buildSuccess(payload, {
+      propertyId: item.propertyId,
+      orgId: caller.orgId,
+    });
   }
 
   async recordStockAdjustment(
@@ -817,14 +1120,34 @@ export class MockInventoryRepository implements IInventoryRepository {
   > {
     hydrateRuntimeStore();
 
-    if (
-      input.idempotencyKey &&
-      processedTransactionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedTransactionMutations.get(input.idempotencyKey)!,
-        { idempotentReplay: true },
+    const auth = authorizeInventoryAccess(
+      input.propertyId,
+      "MANAGE_STOCK_OR_ITEMS",
+    );
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("INV"),
+      };
+    }
+    const { caller, property } = auth;
+    const idempScope = `${property.id}:${input.itemId}`;
+
+    if (input.idempotencyKey) {
+      const cached = transactionMutationIdempotency.get(
+        caller,
+        "recordStockAdjustment",
+        idempScope,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          idempotentReplay: true,
+          orgId: caller.orgId,
+          propertyId: property.id,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -838,19 +1161,21 @@ export class MockInventoryRepository implements IInventoryRepository {
       };
     }
 
-    const item = runtimeInventoryItems.find(
-      (i) => i.id === input.itemId && i.propertyId === input.propertyId,
+    const resolved = resolveAuthorizedInventoryItem(
+      caller,
+      property.id,
+      input.itemId,
     );
-    if (!item) {
+    if (!resolved.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message:
-            "Selected inventory item does not belong to the active property.",
+        error: createApiErrorDetail(resolved.status, {
+          message: resolved.message,
         }),
         requestId: generateRequestId("INV"),
       };
     }
+    const item = resolved.item;
 
     if (item.itemStatus !== "ACTIVE") {
       return {
@@ -928,8 +1253,8 @@ export class MockInventoryRepository implements IInventoryRepository {
     const nowIso = new Date().toISOString();
     const tx: OwnerInventoryTransactionDto = {
       id: `tx_inv_${Date.now().toString(36)}_${runtimeInventoryTransactions.length + 1}`,
-      transactionRef: generateTransactionRef(),
-      orgId: item.orgId,
+      transactionRef: generateTransactionRef(caller.orgId),
+      orgId: caller.orgId,
       itemId: item.id,
       itemSku: item.sku,
       itemName: item.name,
@@ -943,21 +1268,49 @@ export class MockInventoryRepository implements IInventoryRepository {
       transactionDate: input.transactionDate.trim(),
       reason,
       notes: input.notes?.trim() || undefined,
-      actorLabel: "Vikram Chatterjee (Owner)",
+      actorLabel: caller.actorLabel,
       createdAtIso: nowIso,
       isDemoMock: true,
     };
 
-    runtimeInventoryTransactions.unshift(tx);
-    syncItemFromLedger(item);
-    item.updatedAtIso = nowIso;
+    try {
+      executeWithStoreRollback(
+        [
+          snapshotArrayStore(runtimeInventoryItems),
+          snapshotArrayStore(runtimeInventoryTransactions),
+        ],
+        () => {
+          runtimeInventoryTransactions.unshift(tx);
+          syncItemFromLedger(item);
+          item.updatedAtIso = nowIso;
+          persistRuntimeInventory();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Unable to record stock adjustment due to a persistence failure. Changes were rolled back.",
+        }),
+        requestId: generateRequestId("INV"),
+      };
+    }
 
     const payload = { item, transaction: tx };
     if (input.idempotencyKey) {
-      processedTransactionMutations.set(input.idempotencyKey, cloneData(payload));
+      transactionMutationIdempotency.set(
+        caller,
+        "recordStockAdjustment",
+        idempScope,
+        input.idempotencyKey,
+        cloneData(payload),
+      );
     }
-    persistRuntimeInventory();
 
-    return buildSuccess(payload, { propertyId: item.propertyId });
+    return buildSuccess(payload, {
+      propertyId: item.propertyId,
+      orgId: caller.orgId,
+    });
   }
 }

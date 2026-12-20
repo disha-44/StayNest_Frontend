@@ -346,7 +346,9 @@ function toResidentSafeServiceRequest(
         toStatus: entry.toStatus,
         noteText: isOwnEntry
           ? entry.noteText
-          : entry.entryType === "STATUS_CHANGE" && entry.toStatus === "RESOLVED"
+          : (entry.entryType === "STATUS_CHANGE" ||
+                entry.entryType === "RESOLUTION") &&
+              entry.toStatus === "RESOLVED"
             ? entry.noteText
             : undefined,
         timestampIso: entry.timestampIso,

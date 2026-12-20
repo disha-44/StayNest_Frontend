@@ -491,6 +491,8 @@ function hydrateV2FromStorage(storage: StorageLike): void {
     }
   }
 
+  normalizeLegacyServiceRequestMetadata(runtimeServiceRequests);
+
   const rawGenPrefsByOrg = safeParseObject<
     Record<string, OwnerGeneralPreferencesDto>
   >(storage.getItem(STORAGE_KEYS.generalPreferencesByOrg));
@@ -1154,19 +1156,58 @@ export function getNotificationPreferencesForOrg(
   return fallback;
 }
 
+export function normalizeLegacyServiceRequestMetadata(
+  requests: OwnerServiceRequestDto[],
+): void {
+  for (const sr of requests) {
+    if (!sr.createdByKind) {
+      sr.createdByKind = "OWNER";
+    }
+    if (Array.isArray(sr.activityLog)) {
+      for (const act of sr.activityLog) {
+        if (!act.authorKind) {
+          act.authorKind = act.entryType === "WORK_NOTE" ? "STAFF" : "OWNER";
+        }
+        if (!act.visibility) {
+          act.visibility =
+            act.entryType === "WORK_NOTE"
+              ? "INTERNAL_ONLY"
+              : "RESIDENT_VISIBLE";
+        }
+      }
+    }
+  }
+}
+
 export function getCmsHomepageForOrg(
   orgId: EntityId = DEFAULT_DEMO_ORG_ID,
 ): CmsHomepageContentRecordDto {
   if (runtimeCmsHomepageByOrg[orgId]) {
     return runtimeCmsHomepageByOrg[orgId];
   }
-  const fallback = structuredClone(
-    MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[orgId] ??
-      MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[DEFAULT_DEMO_ORG_ID],
+  const seeded = MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[orgId];
+  if (seeded) {
+    const copy = structuredClone(seeded);
+    copy.orgId = orgId;
+    runtimeCmsHomepageByOrg[orgId] = copy;
+    return copy;
+  }
+  // Neutral unpublished draft baseline for any non-seeded organization (never inherit Sunrise published content)
+  const template = structuredClone(
+    MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[DEFAULT_DEMO_ORG_ID],
   );
-  fallback.orgId = orgId;
-  runtimeCmsHomepageByOrg[orgId] = fallback;
-  return fallback;
+  const orgName =
+    runtimeOrganizations.find((o) => o.id === orgId)?.name ?? "Managed PG Residence";
+  template.orgId = orgId;
+  template.publicationStatus = "DRAFT";
+  template.hasUnpublishedDraftChanges = true;
+  template.draft.hero.headline = `${orgName} Residences`;
+  template.published.hero.headline = `${orgName} Residences`;
+  template.seoDraft.metaTitle = `${orgName} | StayNest`;
+  template.seoPublished.metaTitle = `${orgName} | StayNest`;
+  delete template.lastPublishedAtIso;
+  runtimeCmsHomepageByOrg[orgId] = template;
+  return template;
 }
 
 export function persistRuntimeOrganizations(): void {
@@ -1251,6 +1292,7 @@ export function persistRuntimeStaff(): void {
 }
 
 export function persistRuntimeInventory(): void {
+  assertPersistenceHealthy("persistRuntimeInventory");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {
@@ -1358,6 +1400,7 @@ export function persistRuntimeSettings(): void {
 }
 
 export function persistRuntimeCms(): void {
+  assertPersistenceHealthy("persistRuntimeCms");
   const storage = getBrowserStorage();
   if (!storage) return;
   try {

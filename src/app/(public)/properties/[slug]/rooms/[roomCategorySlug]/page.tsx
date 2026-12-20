@@ -9,7 +9,10 @@ import {
   buildPublicMetadata,
 } from "@/lib/config/seo";
 import { formatWholeMoney } from "@/lib/utils/format";
-import { getCachedRoomCategoryBySlug } from "@/lib/seo/cached-public-data";
+import {
+  getCachedPropertyBySlug,
+  getCachedRoomCategoryBySlug,
+} from "@/lib/seo/cached-public-data";
 
 interface RoomCategoryDetailsPageProps {
   params: Promise<{ slug: string; roomCategorySlug: string }>;
@@ -19,7 +22,10 @@ export async function generateMetadata({
   params,
 }: RoomCategoryDetailsPageProps): Promise<Metadata> {
   const { slug, roomCategorySlug } = await params;
-  const res = await getCachedRoomCategoryBySlug(slug, roomCategorySlug);
+  const [res, propertyRes] = await Promise.all([
+    getCachedRoomCategoryBySlug(slug, roomCategorySlug),
+    getCachedPropertyBySlug(slug),
+  ]);
 
   if (!res.success) {
     return buildNoIndexMetadata(
@@ -36,11 +42,13 @@ export async function generateMetadata({
   const description = `${roomCategory.sharingLabel} sharing · ${roomCategory.coolingLabel} · ${occupancyUnit} (${rentText}/month) at ${property.name} (${property.accommodationTypeLabel}). Live room and bed availability is confirmed on inquiry.`;
 
   const primaryImage = roomCategory.gallery[0] ?? property.coverImage;
+  const noIndex = propertyRes.success ? Boolean(propertyRes.data.seo?.noIndex) : true;
 
   return buildPublicMetadata({
     title,
     description,
     canonicalPath: `/properties/${property.slug}/rooms/${roomCategory.slug}`,
+    noIndex,
     imagePath: primaryImage.src,
     imageAlt: primaryImage.alt,
   });

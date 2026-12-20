@@ -10,18 +10,26 @@ import {
   isServiceRequestUnresolved,
   SERVICE_REQUEST_PRIORITIES,
 } from "@/lib/validations/service-request";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   hydrateRuntimeStore,
   persistRuntimeServiceRequests,
-  runtimeMasters,
   runtimeResidents,
   runtimeRooms,
   runtimeServiceRequests,
   runtimeStaff,
 } from "@/mock/repositories/booking-inventory-store";
 import type { IServiceRequestRepository } from "@/mock/repositories/interfaces";
-import type { ApiResponse } from "@/types/api";
+import {
+  executeWithStoreRollback,
+  listOrgScopedMasters,
+  snapshotArrayStore,
+  TenantIdempotencyCache,
+} from "@/mock/repositories/repository-utils";
+import {
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
+import type { ApiResponse, SupportedHttpErrorStatus } from "@/types/api";
 import type {
   AddServiceRequestWorkNoteInput,
   AssignServiceRequestStaffInput,
@@ -30,6 +38,7 @@ import type {
   OwnerServiceRequestDto,
   OwnerServiceRequestListResultDto,
   OwnerServiceRequestQueryParams,
+  PropertySummaryDto,
   ServiceRequestActivityEntryDto,
   ServiceRequestPriority,
   ServiceRequestResidentOptionDto,
@@ -39,10 +48,59 @@ import type {
   UpdateServiceRequestPriorityInput,
 } from "@/types/entities";
 
-const processedCreateMutations = new Map<string, OwnerServiceRequestDto>();
-const processedActionMutations = new Map<string, OwnerServiceRequestDto>();
+const srCreateIdempotency =
+  new TenantIdempotencyCache<OwnerServiceRequestDto>();
+const srActionIdempotency =
+  new TenantIdempotencyCache<OwnerServiceRequestDto>();
 
-const OWNER_ACTOR_LABEL = "Vikram Chatterjee (Owner)";
+type ServiceRequestAccessMode = "VIEW_OR_WORK" | "ASSIGN_OR_PRIORITY";
+
+function authorizeServiceRequestAccess(
+  propertyId: string,
+  mode: ServiceRequestAccessMode,
+):
+  | {
+      ok: true;
+      caller: VerifiedCallerContext;
+      property: PropertySummaryDto;
+    }
+  | { ok: false; status: SupportedHttpErrorStatus; message: string } {
+  const allowedRoles: VerifiedCallerContext["role"][] =
+    mode === "ASSIGN_OR_PRIORITY"
+      ? ["ORG_OWNER", "ORG_ADMIN", "PROPERTY_MANAGER", "RECEPTIONIST"]
+      : [
+          "ORG_OWNER",
+          "ORG_ADMIN",
+          "PROPERTY_MANAGER",
+          "RECEPTIONIST",
+          "HOUSEKEEPING",
+          "SECURITY",
+        ];
+
+  const access = requireOwnerOrStaffAccess({
+    propertyId,
+    requiredPermission: "workorder.assign",
+    allowedRoles,
+  });
+  if (!access.ok || !access.data.property) {
+    return {
+      ok: false,
+      status: access.ok ? 403 : access.status,
+      message: access.ok
+        ? "Unable to verify authorized property context."
+        : access.message,
+    };
+  }
+  return {
+    ok: true,
+    caller: access.data.caller,
+    property: access.data.property,
+  };
+}
+
+function resolveAuthorKind(role: VerifiedCallerContext["role"]): "OWNER" | "STAFF" {
+  return role === "ORG_OWNER" || role === "ORG_ADMIN" ? "OWNER" : "STAFF";
+}
 
 function cloneData<T>(value: T): T {
   return structuredClone(value);
@@ -64,12 +122,8 @@ function buildSuccess<T>(
   };
 }
 
-function getActiveServiceCategories(
-  orgId = "org_sunrise_01",
-): DynamicMasterOptionDto[] {
-  return runtimeMasters.filter(
-    (m) => m.orgId === orgId && m.group === "SERVICE_CATEGORY" && m.isActive,
-  ).sort((a, b) => a.sortOrder - b.sortOrder);
+function getActiveServiceCategories(orgId: string): DynamicMasterOptionDto[] {
+  return listOrgScopedMasters(orgId, "SERVICE_CATEGORY", true);
 }
 
 function computeIsOverdue(
@@ -96,8 +150,9 @@ function getPriorityWeight(priority: ServiceRequestPriority): number {
   );
 }
 
-function generateServiceRequestReference(): string {
-  const nums = runtimeServiceRequests
+function generateServiceRequestReference(orgId: string): string {
+  const scopedRefs = runtimeServiceRequests.filter((r) => r.orgId === orgId);
+  const nums = scopedRefs
     .map((r) => {
       const m = r.requestReference.match(/SR-\d{4}-(\d+)/);
       return m ? Number(m[1]) : 0;
@@ -105,7 +160,7 @@ function generateServiceRequestReference(): string {
     .filter((n) => !Number.isNaN(n));
   let candidate = nums.length > 0 ? Math.max(...nums) + 1 : 1;
   let ref = `SR-2026-${String(candidate).padStart(4, "0")}`;
-  while (runtimeServiceRequests.some((r) => r.requestReference === ref)) {
+  while (scopedRefs.some((r) => r.requestReference === ref)) {
     candidate += 1;
     ref = `SR-2026-${String(candidate).padStart(4, "0")}`;
   }
@@ -117,12 +172,14 @@ function generateId(prefix: string): string {
 }
 
 function buildResidentOptions(
+  orgId: string,
   propertyId: string,
 ): ServiceRequestResidentOptionDto[] {
   // Privacy: strictly expose operational reference + name + room assignment; never phone/email/KYC/emergency contact.
   return runtimeResidents
     .filter(
       (res) =>
+        res.orgId === orgId &&
         res.propertyId === propertyId &&
         res.residentStatus !== "CANCELLED" &&
         res.residentStatus !== "INACTIVE" &&
@@ -139,9 +196,12 @@ function buildResidentOptions(
     }));
 }
 
-function buildRoomOptions(propertyId: string): ServiceRequestRoomOptionDto[] {
+function buildRoomOptions(
+  orgId: string,
+  propertyId: string,
+): ServiceRequestRoomOptionDto[] {
   return runtimeRooms
-    .filter((room) => room.propertyId === propertyId)
+    .filter((room) => room.orgId === orgId && room.propertyId === propertyId)
     .sort((a, b) => a.roomNo.localeCompare(b.roomNo))
     .map((room) => ({
       id: room.id,
@@ -151,12 +211,14 @@ function buildRoomOptions(propertyId: string): ServiceRequestRoomOptionDto[] {
 }
 
 function buildStaffOptions(
+  orgId: string,
   propertyId: string,
   onlyActive: boolean,
 ): ServiceRequestStaffOptionDto[] {
   return runtimeStaff
     .filter(
       (stf) =>
+        stf.orgId === orgId &&
         stf.propertyId === propertyId &&
         (!onlyActive || stf.employmentStatus === "ACTIVE"),
     )
@@ -194,20 +256,19 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     params: OwnerServiceRequestQueryParams,
   ): Promise<ApiResponse<OwnerServiceRequestListResultDto>> {
     hydrateRuntimeStore();
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
+    const auth = authorizeServiceRequestAccess(params.propertyId, "VIEW_OR_WORK");
+    if (!auth.ok) {
       return {
         success: false,
-        error: createApiErrorDetail(404, {
-          message: "Selected property could not be found.",
-        }),
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
         requestId: generateRequestId("ERR"),
       };
     }
 
+    const { caller, property } = auth;
     const todayIso = getTodayIsoDate();
     const propertyRequests = runtimeServiceRequests
-      .filter((r) => r.propertyId === property.id)
+      .filter((r) => r.orgId === caller.orgId && r.propertyId === property.id)
       .map((r) => refreshComputedOverdue(cloneData(r), todayIso));
 
     const summary = {
@@ -320,14 +381,15 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
       {
         items: pageResult.items,
         summary,
-        categoryOptions: getActiveServiceCategories(),
-        residentOptions: buildResidentOptions(property.id),
-        roomOptions: buildRoomOptions(property.id),
-        eligibleStaffOptions: buildStaffOptions(property.id, true),
-        filterStaffOptions: buildStaffOptions(property.id, false),
+        categoryOptions: getActiveServiceCategories(caller.orgId),
+        residentOptions: buildResidentOptions(caller.orgId, property.id),
+        roomOptions: buildRoomOptions(caller.orgId, property.id),
+        eligibleStaffOptions: buildStaffOptions(caller.orgId, property.id, true),
+        filterStaffOptions: buildStaffOptions(caller.orgId, property.id, false),
       },
       {
         propertyId: property.id,
+        orgId: caller.orgId,
         pagination: pageResult.pagination,
       },
     );
@@ -338,8 +400,18 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     requestId: string,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(propertyId, "VIEW_OR_WORK");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
+    const { caller, property } = auth;
     const record = runtimeServiceRequests.find(
-      (r) => r.id === requestId && r.propertyId === propertyId,
+      (r) => r.orgId === caller.orgId && r.id === requestId,
     );
     if (!record) {
       return {
@@ -350,10 +422,19 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
         requestId: generateRequestId("ERR"),
       };
     }
+    if (record.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property service request access is forbidden.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
     return buildSuccess(
       refreshComputedOverdue(cloneData(record), getTodayIsoDate()),
-      { propertyId },
+      { propertyId: property.id, orgId: caller.orgId },
     );
   }
 
@@ -361,15 +442,31 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     input: CreateOwnerServiceRequestInput,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(input.propertyId, "VIEW_OR_WORK");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedCreateMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedCreateMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const { caller, property } = auth;
+    const scopeKey = `${property.id}:sr_create`;
+    if (input.idempotencyKey) {
+      const cached = srCreateIdempotency.get(
+        caller,
+        "createOwnerServiceRequest",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     if (input.simulateFailure) {
@@ -378,17 +475,6 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
         error: createApiErrorDetail(500, {
           message:
             "Simulated server error while saving the service request. Your form details were preserved—please retry.",
-        }),
-        requestId: generateRequestId("ERR"),
-      };
-    }
-
-    const property = MOCK_PROPERTIES.find((p) => p.id === input.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: "Selected property could not be found.",
         }),
         requestId: generateRequestId("ERR"),
       };
@@ -406,7 +492,7 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
       };
     }
 
-    const categoryMaster = getActiveServiceCategories().find(
+    const categoryMaster = getActiveServiceCategories(caller.orgId).find(
       (c) => c.code === input.categoryCode,
     );
     if (!categoryMaster) {
@@ -449,7 +535,9 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     if (input.residentId?.trim()) {
       linkedResident = runtimeResidents.find(
         (res) =>
-          res.id === input.residentId!.trim() && res.propertyId === property.id,
+          res.orgId === caller.orgId &&
+          res.id === input.residentId!.trim() &&
+          res.propertyId === property.id,
       );
       if (!linkedResident) {
         return {
@@ -472,7 +560,9 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     if (input.roomId?.trim()) {
       linkedRoom = runtimeRooms.find(
         (room) =>
-          room.id === input.roomId!.trim() && room.propertyId === property.id,
+          room.orgId === caller.orgId &&
+          room.id === input.roomId!.trim() &&
+          room.propertyId === property.id,
       );
       if (!linkedRoom) {
         return {
@@ -511,6 +601,7 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     if (!linkedRoom && linkedResident?.assignedRoomId) {
       linkedRoom = runtimeRooms.find(
         (room) =>
+          room.orgId === caller.orgId &&
           room.id === linkedResident!.assignedRoomId &&
           room.propertyId === property.id,
       );
@@ -520,6 +611,7 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     if (input.assignedStaffId?.trim()) {
       assignedStaff = runtimeStaff.find(
         (stf) =>
+          stf.orgId === caller.orgId &&
           stf.id === input.assignedStaffId!.trim() &&
           stf.propertyId === property.id,
       );
@@ -556,8 +648,9 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
 
     const nowIso = new Date().toISOString();
     const requestId = generateId("sr");
-    const requestReference = generateServiceRequestReference();
+    const requestReference = generateServiceRequestReference(caller.orgId);
     const initialStatus = assignedStaff ? "ASSIGNED" : "NEW";
+    const authorKind = resolveAuthorKind(caller.role);
 
     const createdEntry: ServiceRequestActivityEntryDto = {
       id: generateId("sr_act"),
@@ -571,13 +664,15 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
       assignedStaffReference: assignedStaff?.staffReference,
       assignedStaffName: assignedStaff?.fullName,
       timestampIso: nowIso,
-      actorLabel: OWNER_ACTOR_LABEL,
+      actorLabel: caller.actorLabel,
+      authorKind,
+      visibility: "RESIDENT_VISIBLE",
     };
 
     const created: OwnerServiceRequestDto = {
       id: requestId,
       requestReference,
-      orgId: property.orgId,
+      orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,
       propertyCode: property.code,
@@ -600,8 +695,9 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
       reportedAtIso: nowIso,
       targetResolutionDate,
       isOverdue: false,
-      createdBy: OWNER_ACTOR_LABEL,
-      updatedBy: OWNER_ACTOR_LABEL,
+      createdBy: caller.actorLabel,
+      createdByKind: authorKind,
+      updatedBy: caller.actorLabel,
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
       activityLog: [createdEntry],
@@ -609,39 +705,90 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     };
 
     refreshComputedOverdue(created, todayIso);
-    runtimeServiceRequests.unshift(created);
-    persistRuntimeServiceRequests();
 
-    if (input.idempotencyKey) {
-      processedCreateMutations.set(input.idempotencyKey, cloneData(created));
+    try {
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeServiceRequests)],
+        () => {
+          runtimeServiceRequests.unshift(created);
+          persistRuntimeServiceRequests();
+        },
+      );
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Service request could not be saved due to persistence failure. Changes were rolled back.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
 
-    return buildSuccess(created, { propertyId: property.id });
+    if (input.idempotencyKey) {
+      srCreateIdempotency.set(
+        caller,
+        "createOwnerServiceRequest",
+        scopeKey,
+        input.idempotencyKey,
+        created,
+      );
+    }
+
+    return buildSuccess(created, { propertyId: property.id, orgId: caller.orgId });
   }
 
   async assignStaff(
     input: AssignServiceRequestStaffInput,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(
+      input.propertyId,
+      "ASSIGN_OR_PRIORITY",
+    );
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedActionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedActionMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const { caller, property } = auth;
+    const scopeKey = `${property.id}:sr_assign:${input.requestId}`;
+    if (input.idempotencyKey) {
+      const cached = srActionIdempotency.get(
+        caller,
+        "assignStaff",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     const record = runtimeServiceRequests.find(
-      (r) => r.id === input.requestId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.requestId,
     );
     if (!record) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Service request could not be found in the selected property.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+    if (record.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property staff assignment is forbidden.",
         }),
         requestId: generateRequestId("ERR"),
       };
@@ -658,7 +805,10 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     }
 
     const staff = runtimeStaff.find(
-      (s) => s.id === input.staffId && s.propertyId === input.propertyId,
+      (s) =>
+        s.orgId === caller.orgId &&
+        s.id === input.staffId &&
+        s.propertyId === property.id,
     );
     if (!staff) {
       return {
@@ -700,67 +850,131 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     const previousStatus = record.status;
     const nextStatus = record.status === "NEW" ? "ASSIGNED" : record.status;
     const nowIso = new Date().toISOString();
+    const authorKind = resolveAuthorKind(caller.role);
 
-    record.assignedStaffId = staff.id;
-    record.assignedStaffReference = staff.staffReference;
-    record.assignedStaffName = staff.fullName;
-    record.assignedStaffRoleLabel = staff.roleLabel;
-    record.status = nextStatus;
-    record.updatedBy = OWNER_ACTOR_LABEL;
-    record.updatedAtIso = nowIso;
+    try {
+      let updated: OwnerServiceRequestDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeServiceRequests)],
+        () => {
+          const live = runtimeServiceRequests.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === record.id &&
+              r.propertyId === property.id,
+          )!;
+          live.assignedStaffId = staff.id;
+          live.assignedStaffReference = staff.staffReference;
+          live.assignedStaffName = staff.fullName;
+          live.assignedStaffRoleLabel = staff.roleLabel;
+          live.status = nextStatus;
+          live.updatedBy = caller.actorLabel;
+          live.updatedAtIso = nowIso;
 
-    const actionText = previousStaffName
-      ? `Reassigned from ${previousStaffName} to ${staff.fullName}`
-      : `Assigned to ${staff.fullName}`;
+          const actionText = previousStaffName
+            ? `Reassigned from ${previousStaffName} to ${staff.fullName}`
+            : `Assigned to ${staff.fullName}`;
 
-    record.activityLog.push({
-      id: generateId("sr_act"),
-      requestId: record.id,
-      entryType: "ASSIGNMENT",
-      action: actionText,
-      fromStatus: previousStatus !== nextStatus ? previousStatus : undefined,
-      toStatus: previousStatus !== nextStatus ? nextStatus : undefined,
-      assignedStaffId: staff.id,
-      assignedStaffReference: staff.staffReference,
-      assignedStaffName: staff.fullName,
-      noteText: input.note?.trim() || undefined,
-      timestampIso: nowIso,
-      actorLabel: OWNER_ACTOR_LABEL,
-    });
+          live.activityLog.push({
+            id: generateId("sr_act"),
+            requestId: live.id,
+            entryType: "ASSIGNMENT",
+            action: actionText,
+            fromStatus: previousStatus !== nextStatus ? previousStatus : undefined,
+            toStatus: previousStatus !== nextStatus ? nextStatus : undefined,
+            assignedStaffId: staff.id,
+            assignedStaffReference: staff.staffReference,
+            assignedStaffName: staff.fullName,
+            noteText: input.note?.trim() || undefined,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            authorKind,
+            visibility: "RESIDENT_VISIBLE",
+          });
 
-    refreshComputedOverdue(record, getTodayIsoDate());
-    persistRuntimeServiceRequests();
+          refreshComputedOverdue(live, getTodayIsoDate());
+          persistRuntimeServiceRequests();
+          updated = live;
+        },
+      );
 
-    if (input.idempotencyKey) {
-      processedActionMutations.set(input.idempotencyKey, cloneData(record));
+      if (input.idempotencyKey && updated) {
+        srActionIdempotency.set(
+          caller,
+          "assignStaff",
+          scopeKey,
+          input.idempotencyKey,
+          updated,
+        );
+      }
+
+      return buildSuccess(updated!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Staff assignment failed during persistence and was rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
-
-    return buildSuccess(record, { propertyId: input.propertyId });
   }
 
   async updatePriority(
     input: UpdateServiceRequestPriorityInput,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(
+      input.propertyId,
+      "ASSIGN_OR_PRIORITY",
+    );
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedActionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedActionMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const { caller, property } = auth;
+    const scopeKey = `${property.id}:sr_prio:${input.requestId}`;
+    if (input.idempotencyKey) {
+      const cached = srActionIdempotency.get(
+        caller,
+        "updatePriority",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     const record = runtimeServiceRequests.find(
-      (r) => r.id === input.requestId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.requestId,
     );
     if (!record) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Service request could not be found in the selected property.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+    if (record.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property priority update is forbidden.",
         }),
         requestId: generateRequestId("ERR"),
       };
@@ -779,59 +993,120 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     if (record.priority === input.priority) {
       return buildSuccess(
         refreshComputedOverdue(cloneData(record), getTodayIsoDate()),
-        { propertyId: input.propertyId },
+        { propertyId: property.id, orgId: caller.orgId },
       );
     }
 
     const previousPriority = record.priority;
     const nowIso = new Date().toISOString();
+    const authorKind = resolveAuthorKind(caller.role);
 
-    record.priority = input.priority;
-    record.updatedBy = OWNER_ACTOR_LABEL;
-    record.updatedAtIso = nowIso;
-    record.activityLog.push({
-      id: generateId("sr_act"),
-      requestId: record.id,
-      entryType: "PRIORITY_CHANGE",
-      action: `Priority changed from ${previousPriority} to ${input.priority}`,
-      noteText: input.note?.trim() || undefined,
-      timestampIso: nowIso,
-      actorLabel: OWNER_ACTOR_LABEL,
-    });
+    try {
+      let updated: OwnerServiceRequestDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeServiceRequests)],
+        () => {
+          const live = runtimeServiceRequests.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === record.id &&
+              r.propertyId === property.id,
+          )!;
+          live.priority = input.priority;
+          live.updatedBy = caller.actorLabel;
+          live.updatedAtIso = nowIso;
+          live.activityLog.push({
+            id: generateId("sr_act"),
+            requestId: live.id,
+            entryType: "PRIORITY_CHANGE",
+            action: `Priority changed from ${previousPriority} to ${input.priority}`,
+            noteText: input.note?.trim() || undefined,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            authorKind,
+            visibility: "RESIDENT_VISIBLE",
+          });
 
-    refreshComputedOverdue(record, getTodayIsoDate());
-    persistRuntimeServiceRequests();
+          refreshComputedOverdue(live, getTodayIsoDate());
+          persistRuntimeServiceRequests();
+          updated = live;
+        },
+      );
 
-    if (input.idempotencyKey) {
-      processedActionMutations.set(input.idempotencyKey, cloneData(record));
+      if (input.idempotencyKey && updated) {
+        srActionIdempotency.set(
+          caller,
+          "updatePriority",
+          scopeKey,
+          input.idempotencyKey,
+          updated,
+        );
+      }
+
+      return buildSuccess(updated!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Priority update failed during persistence and was rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
-
-    return buildSuccess(record, { propertyId: input.propertyId });
   }
 
   async transitionStatus(
     input: TransitionServiceRequestStatusInput,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(input.propertyId, "VIEW_OR_WORK");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedActionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedActionMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const { caller, property } = auth;
+    const scopeKey = `${property.id}:sr_stat:${input.requestId}`;
+    if (input.idempotencyKey) {
+      const cached = srActionIdempotency.get(
+        caller,
+        "transitionStatus",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     const record = runtimeServiceRequests.find(
-      (r) => r.id === input.requestId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.requestId,
     );
     if (!record) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Service request could not be found in the selected property.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+    if (record.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property service request transition is forbidden.",
         }),
         requestId: generateRequestId("ERR"),
       };
@@ -878,15 +1153,7 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     const nowIso = new Date().toISOString();
     const isReopen =
       previousStatus === "RESOLVED" && input.targetStatus === "IN_PROGRESS";
-
-    record.status = input.targetStatus;
-    record.updatedBy = OWNER_ACTOR_LABEL;
-    record.updatedAtIso = nowIso;
-
-    if (input.targetStatus === "RESOLVED" && resolutionNotes) {
-      record.resolvedAtIso = nowIso;
-      record.resolutionNotes = resolutionNotes;
-    }
+    const authorKind = resolveAuthorKind(caller.role);
 
     let entryType: ServiceRequestActivityEntryDto["entryType"] =
       "STATUS_CHANGE";
@@ -903,55 +1170,123 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
       action = "Request cancelled";
     }
 
-    // Prior resolution entries and work notes remain preserved inside record.activityLog.
-    record.activityLog.push({
-      id: generateId("sr_act"),
-      requestId: record.id,
-      entryType,
-      action,
-      fromStatus: previousStatus,
-      toStatus: input.targetStatus,
-      noteText:
-        input.targetStatus === "RESOLVED"
-          ? resolutionNotes
-          : input.note?.trim() || undefined,
-      timestampIso: nowIso,
-      actorLabel: OWNER_ACTOR_LABEL,
-    });
+    try {
+      let updated: OwnerServiceRequestDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeServiceRequests)],
+        () => {
+          const live = runtimeServiceRequests.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === record.id &&
+              r.propertyId === property.id,
+          )!;
+          live.status = input.targetStatus;
+          live.updatedBy = caller.actorLabel;
+          live.updatedAtIso = nowIso;
 
-    refreshComputedOverdue(record, getTodayIsoDate());
-    persistRuntimeServiceRequests();
+          if (input.targetStatus === "RESOLVED" && resolutionNotes) {
+            live.resolvedAtIso = nowIso;
+            live.resolutionNotes = resolutionNotes;
+          }
 
-    if (input.idempotencyKey) {
-      processedActionMutations.set(input.idempotencyKey, cloneData(record));
+          live.activityLog.push({
+            id: generateId("sr_act"),
+            requestId: live.id,
+            entryType,
+            action,
+            fromStatus: previousStatus,
+            toStatus: input.targetStatus,
+            noteText:
+              input.targetStatus === "RESOLVED"
+                ? resolutionNotes
+                : input.note?.trim() || undefined,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            authorKind,
+            visibility: "RESIDENT_VISIBLE",
+          });
+
+          refreshComputedOverdue(live, getTodayIsoDate());
+          persistRuntimeServiceRequests();
+          updated = live;
+        },
+      );
+
+      if (input.idempotencyKey && updated) {
+        srActionIdempotency.set(
+          caller,
+          "transitionStatus",
+          scopeKey,
+          input.idempotencyKey,
+          updated,
+        );
+      }
+
+      return buildSuccess(updated!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Status transition failed during persistence and was rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
-
-    return buildSuccess(record, { propertyId: input.propertyId });
   }
 
   async addWorkNote(
     input: AddServiceRequestWorkNoteInput,
   ): Promise<ApiResponse<OwnerServiceRequestDto>> {
     hydrateRuntimeStore();
+    const auth = authorizeServiceRequestAccess(input.propertyId, "VIEW_OR_WORK");
+    if (!auth.ok) {
+      return {
+        success: false,
+        error: createApiErrorDetail(auth.status, { message: auth.message }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
 
-    if (
-      input.idempotencyKey &&
-      processedActionMutations.has(input.idempotencyKey)
-    ) {
-      return buildSuccess(
-        processedActionMutations.get(input.idempotencyKey)!,
-        { propertyId: input.propertyId, idempotentReplay: true },
+    const { caller, property } = auth;
+    const scopeKey = `${property.id}:sr_note:${input.requestId}`;
+    if (input.idempotencyKey) {
+      const cached = srActionIdempotency.get(
+        caller,
+        "addWorkNote",
+        scopeKey,
+        input.idempotencyKey,
       );
+      if (cached) {
+        return buildSuccess(cached, {
+          propertyId: property.id,
+          orgId: caller.orgId,
+          idempotentReplay: true,
+        });
+      }
     }
 
     const record = runtimeServiceRequests.find(
-      (r) => r.id === input.requestId && r.propertyId === input.propertyId,
+      (r) => r.orgId === caller.orgId && r.id === input.requestId,
     );
     if (!record) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
           message: "Service request could not be found in the selected property.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+    if (record.propertyId !== property.id) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Cross-property work note modification is forbidden.",
         }),
         requestId: generateRequestId("ERR"),
       };
@@ -982,25 +1317,63 @@ export class MockServiceRequestRepository implements IServiceRequestRepository {
     }
 
     const nowIso = new Date().toISOString();
-    record.updatedBy = OWNER_ACTOR_LABEL;
-    record.updatedAtIso = nowIso;
-    record.activityLog.push({
-      id: generateId("sr_act"),
-      requestId: record.id,
-      entryType: "WORK_NOTE",
-      action: "Work progress note added",
-      noteText,
-      timestampIso: nowIso,
-      actorLabel: OWNER_ACTOR_LABEL,
-    });
+    const authorKind = resolveAuthorKind(caller.role);
 
-    refreshComputedOverdue(record, getTodayIsoDate());
-    persistRuntimeServiceRequests();
+    try {
+      let updated: OwnerServiceRequestDto | undefined;
+      executeWithStoreRollback(
+        [snapshotArrayStore(runtimeServiceRequests)],
+        () => {
+          const live = runtimeServiceRequests.find(
+            (r) =>
+              r.orgId === caller.orgId &&
+              r.id === record.id &&
+              r.propertyId === property.id,
+          )!;
+          live.updatedBy = caller.actorLabel;
+          live.updatedAtIso = nowIso;
+          // Owner/staff work notes are strictly INTERNAL_ONLY via trusted server/repository metadata.
+          live.activityLog.push({
+            id: generateId("sr_act"),
+            requestId: live.id,
+            entryType: "WORK_NOTE",
+            action: "Work progress note added",
+            noteText,
+            timestampIso: nowIso,
+            actorLabel: caller.actorLabel,
+            authorKind,
+            visibility: "INTERNAL_ONLY",
+          });
 
-    if (input.idempotencyKey) {
-      processedActionMutations.set(input.idempotencyKey, cloneData(record));
+          refreshComputedOverdue(live, getTodayIsoDate());
+          persistRuntimeServiceRequests();
+          updated = live;
+        },
+      );
+
+      if (input.idempotencyKey && updated) {
+        srActionIdempotency.set(
+          caller,
+          "addWorkNote",
+          scopeKey,
+          input.idempotencyKey,
+          updated,
+        );
+      }
+
+      return buildSuccess(updated!, {
+        propertyId: property.id,
+        orgId: caller.orgId,
+      });
+    } catch {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            "Work note failed during persistence and was rolled back cleanly.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
     }
-
-    return buildSuccess(record, { propertyId: input.propertyId });
   }
 }

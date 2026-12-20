@@ -31,14 +31,23 @@ export async function generateMetadata({
 
   const property = res.data;
   const startingRentText = formatWholeMoney(property.startingMonthlyRent, property.currency);
-  const title = `${property.name} — ${property.accommodationTypeLabel} in ${property.locality}, ${property.city}`;
-  const description = `${property.shortSummary} Configured ${property.propertyTypeLabel} with starting rent from ${startingRentText}/month. Availability confirmed directly on inquiry.`;
+  const customMetaTitle = property.seo?.metaTitle?.trim();
+  const title =
+    customMetaTitle ||
+    `${property.name} — ${property.accommodationTypeLabel} in ${property.locality}, ${property.city}`;
+  const description =
+    property.seo?.metaDescription?.trim() ||
+    `${property.shortSummary} Configured ${property.propertyTypeLabel} with starting rent from ${startingRentText}/month. Availability confirmed directly on inquiry.`;
 
   return buildPublicMetadata({
     title,
     description,
     canonicalPath: `/properties/${property.slug}`,
-    imagePath: property.coverImage.src,
+    absoluteTitle: Boolean(customMetaTitle && customMetaTitle.includes("StayNest")),
+    noIndex: Boolean(property.seo?.noIndex),
+    ogTitle: property.seo?.ogTitle?.trim() || undefined,
+    ogDescription: property.seo?.ogDescription?.trim() || undefined,
+    imagePath: property.seo?.ogImageSrc?.trim() || property.coverImage.src,
     imageAlt: property.coverImage.alt,
   });
 }

@@ -316,12 +316,25 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
         continue;
       }
 
-      const property = runtimeProperties.find((p) => p.id === room.propertyId);
-      if (!property || property.status !== "ACTIVE" || !property.published) {
+      const property = runtimeProperties.find(
+        (p) => p.id === room.propertyId && p.orgId === room.orgId,
+      );
+      const owningOrg = property
+        ? runtimeOrganizations.find((o) => o.id === property.orgId)
+        : undefined;
+      if (
+        !property ||
+        property.status !== "ACTIVE" ||
+        !property.published ||
+        !owningOrg ||
+        owningOrg.status !== "ACTIVE"
+      ) {
         continue;
       }
 
-      const cmsRecord = runtimeCmsProperties.find((c) => c.propertyId === property.id);
+      const cmsRecord = runtimeCmsProperties.find(
+        (c) => c.orgId === property.orgId && c.propertyId === property.id,
+      );
       if (cmsRecord) {
         if (cmsRecord.publicationStatus !== "PUBLISHED" || !cmsRecord.published) {
           continue;
@@ -330,7 +343,7 @@ export class MockRoomCatalogRepository implements IRoomCatalogRepository {
           const matchingCmsCat = cmsRecord.published.roomCategories.find(
             (rc) => rc.id === room.roomCategoryId,
           );
-          if (matchingCmsCat && matchingCmsCat.publicationStatus !== "PUBLISHED") {
+          if (!matchingCmsCat || matchingCmsCat.publicationStatus !== "PUBLISHED") {
             continue;
           }
         }

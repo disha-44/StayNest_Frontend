@@ -59,6 +59,7 @@ export interface BuildPublicMetadataInput {
   description: string;
   canonicalPath: string;
   absoluteTitle?: boolean;
+  noIndex?: boolean;
   ogTitle?: string;
   ogDescription?: string;
   imagePath?: string;
@@ -70,6 +71,7 @@ export function buildPublicMetadata({
   description,
   canonicalPath,
   absoluteTitle = false,
+  noIndex = false,
   ogTitle,
   ogDescription,
   imagePath = siteSeoConfig.defaultOgImage,
@@ -87,7 +89,7 @@ export function buildPublicMetadata({
       canonical: canonicalPath,
     },
     robots: {
-      index: true,
+      index: !noIndex,
       follow: true,
     },
     openGraph: {

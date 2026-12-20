@@ -32,18 +32,31 @@ export async function getCachedRoomCategoryBySlug(
 
 export async function getCachedSitemapEntries() {
   "use cache";
-  const listRes = await publicPropertyService.searchProperties({
-    page: 1,
-    pageSize: 24,
-    sort: "recommended",
-  });
-  if (!listRes.success) return [];
+  const allItems = [];
+  let page = 1;
+  let hasMore = true;
+
+  while (hasMore) {
+    const listRes = await publicPropertyService.searchProperties({
+      page,
+      pageSize: 24,
+      sort: "recommended",
+    });
+    if (!listRes.success || listRes.data.length === 0) break;
+
+    allItems.push(...listRes.data);
+    hasMore = Boolean(listRes.meta?.pagination?.hasNextPage);
+    page += 1;
+    if (page > 100) break;
+  }
+
+  if (allItems.length === 0) return [];
 
   const detailResults = await Promise.all(
-    listRes.data.map((item) => publicPropertyService.getPropertyBySlug(item.slug)),
+    allItems.map((item) => publicPropertyService.getPropertyBySlug(item.slug)),
   );
   return detailResults
-    .filter((res) => res.success)
+    .filter((res) => res.success && res.data.seo?.noIndex !== true)
     .map((res) => res.data);
 }
 

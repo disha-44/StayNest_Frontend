@@ -7,7 +7,6 @@ import type { PublicFeaturedPropertyDto } from "@/types/entities";
 export const MOCK_FEATURED_PROPERTIES: PublicFeaturedPropertyDto[] = [
   {
     id: "prop_saltlake_01",
-    orgId: "org_sunrise_01",
     slug: "sunrise-residency-salt-lake",
     name: "Sunrise Residency",
     propertyTypeCode: "PG",
@@ -41,7 +40,6 @@ export const MOCK_FEATURED_PROPERTIES: PublicFeaturedPropertyDto[] = [
   },
   {
     id: "prop_newtown_02",
-    orgId: "org_sunrise_01",
     slug: "lakeside-coliving-new-town",
     name: "Lakeside Co-Living",
     propertyTypeCode: "COLIVING",

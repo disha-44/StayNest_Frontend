@@ -17,11 +17,13 @@ import {
 } from "@/mock/data/public/public-info-pages";
 import { MOCK_PUBLIC_POLICIES } from "@/mock/data/public/public-policies";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
 import {
   getCmsHomepageForOrg,
   hydrateRuntimeStore,
+  runtimeCmsProperties,
   runtimeMealSchedules,
+  runtimeOrganizations,
+  runtimeProperties,
   runtimePropertyMealConfigs,
 } from "@/mock/repositories/booking-inventory-store";
 import type { ApiResponse } from "@/types/api";
@@ -87,14 +89,19 @@ const OWNER_LEAD_IN_FLIGHT_STORE = new Map<
 export class MockPublicContentRepository implements IPublicContentRepository {
   async getHomepageContent(): Promise<ApiResponse<PublicHomepageContentDto>> {
     hydrateRuntimeStore();
-    const homepageRecord = getCmsHomepageForOrg();
-    if (homepageRecord.publicationStatus === "PUBLISHED") {
+    const platformOrg = runtimeOrganizations.find(
+      (org) => org.id === "org_sunrise_01",
+    );
+    const homepageRecord = getCmsHomepageForOrg("org_sunrise_01");
+    if (
+      platformOrg?.status === "ACTIVE" &&
+      homepageRecord.publicationStatus === "PUBLISHED"
+    ) {
       const publishedHomepage = structuredClone(homepageRecord.published);
       publishedHomepage.seo = structuredClone(homepageRecord.seoPublished);
       return buildMockSuccess(publishedHomepage);
     }
     const fallback = structuredClone(MOCK_HOMEPAGE_CONTENT);
-    fallback.seo = structuredClone(homepageRecord.seoPublished);
     return buildMockSuccess(fallback);
   }
 
@@ -224,49 +231,111 @@ export class MockPublicContentRepository implements IPublicContentRepository {
   async getMealMenuContent(): Promise<ApiResponse<PublicMealMenuPageDto>> {
     hydrateRuntimeStore();
     const dto = structuredClone(MOCK_MEAL_MENU_PAGE);
+    const seedMealsBySlug = new Map(
+      dto.propertiesWithMeals.map((item) => [item.propertySlug, item]),
+    );
+    const seedNonMealsBySlug = new Map(
+      dto.propertiesWithoutIncludedMeals.map((item) => [item.propertySlug, item]),
+    );
 
-    for (const cfg of runtimePropertyMealConfigs) {
-      const prop = MOCK_PROPERTIES.find((p) => p.id === cfg.propertyId);
-      if (!prop) continue;
+    const eligibleProps = runtimeProperties.filter((prop) => {
+      const owningOrg = runtimeOrganizations.find((o) => o.id === prop.orgId);
+      if (!owningOrg || owningOrg.status !== "ACTIVE") return false;
+      if (prop.status !== "ACTIVE" || !prop.published) return false;
+      const cmsRecord = runtimeCmsProperties.find(
+        (c) => c.orgId === prop.orgId && c.propertyId === prop.id,
+      );
+      if (
+        cmsRecord &&
+        (cmsRecord.publicationStatus !== "PUBLISHED" || !cmsRecord.published)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
-      if (!cfg.mealsServiceEnabled) {
-        dto.propertiesWithMeals = dto.propertiesWithMeals.filter(
-          (item) => item.propertySlug !== prop.slug,
-        );
-        if (
-          !dto.propertiesWithoutIncludedMeals.some(
-            (item) => item.propertySlug === prop.slug,
-          )
-        ) {
-          dto.propertiesWithoutIncludedMeals.unshift({
-            propertySlug: prop.slug,
-            propertyName: prop.name,
-            locality: prop.locality,
-            note: "In-house meal service is currently not active for this property.",
-          });
-        }
+    const propertiesWithMeals: PublicMealMenuPageDto["propertiesWithMeals"] = [];
+    const propertiesWithoutIncludedMeals: PublicMealMenuPageDto["propertiesWithoutIncludedMeals"] = [];
+
+    for (const prop of eligibleProps) {
+      const cmsRecord = runtimeCmsProperties.find(
+        (c) => c.orgId === prop.orgId && c.propertyId === prop.id,
+      );
+      const displayName =
+        cmsRecord?.publicationStatus === "PUBLISHED" && cmsRecord.published
+          ? cmsRecord.published.profile.displayName
+          : prop.name;
+      const locality =
+        cmsRecord?.publicationStatus === "PUBLISHED" && cmsRecord.published
+          ? cmsRecord.published.profile.locality
+          : prop.locality;
+      const cfg = runtimePropertyMealConfigs.find(
+        (c) => c.orgId === prop.orgId && c.propertyId === prop.id,
+      );
+      const seedMeal = seedMealsBySlug.get(prop.slug);
+      const seedNonMeal = seedNonMealsBySlug.get(prop.slug);
+
+      if (cfg && !cfg.mealsServiceEnabled) {
+        propertiesWithoutIncludedMeals.push({
+          propertySlug: prop.slug,
+          propertyName: displayName,
+          locality,
+          note: "In-house meal service is currently not active for this property.",
+        });
+      } else if (cfg?.mealsServiceEnabled || seedMeal) {
+        propertiesWithMeals.push({
+          propertySlug: prop.slug,
+          propertyName: displayName,
+          locality,
+          mealPlanMode: seedMeal?.mealPlanMode ?? "In-House Dining Plan",
+          mealPolicyNote:
+            cfg?.mealPolicyNote ||
+            seedMeal?.mealPolicyNote ||
+            "In-house meal schedule available for registered residents.",
+        });
       } else {
-        dto.propertiesWithoutIncludedMeals =
-          dto.propertiesWithoutIncludedMeals.filter(
-            (item) => item.propertySlug !== prop.slug,
-          );
-        const existingMealProp = dto.propertiesWithMeals.find(
-          (item) => item.propertySlug === prop.slug,
-        );
-        if (existingMealProp && cfg.mealPolicyNote) {
-          existingMealProp.mealPolicyNote = cfg.mealPolicyNote;
-        }
+        propertiesWithoutIncludedMeals.push({
+          propertySlug: prop.slug,
+          propertyName: displayName,
+          locality,
+          note:
+            seedNonMeal?.note ??
+            "In-house meal service is currently not included for this property.",
+        });
       }
     }
 
-    const sunriseCfg = runtimePropertyMealConfigs.find(
-      (c) => c.propertyId === "prop_saltlake_01",
+    dto.propertiesWithMeals = propertiesWithMeals;
+    dto.propertiesWithoutIncludedMeals = propertiesWithoutIncludedMeals;
+
+    const sunriseProp = runtimeProperties.find(
+      (p) => p.id === "prop_saltlake_01" && p.orgId === "org_sunrise_01",
     );
-    if (!sunriseCfg || sunriseCfg.mealsServiceEnabled) {
+    const sunriseOrg = runtimeOrganizations.find(
+      (o) => o.id === "org_sunrise_01",
+    );
+    const sunriseCms = runtimeCmsProperties.find(
+      (c) => c.orgId === "org_sunrise_01" && c.propertyId === "prop_saltlake_01",
+    );
+    const sunrisePubliclyVisible =
+      sunriseOrg?.status === "ACTIVE" &&
+      sunriseProp?.status === "ACTIVE" &&
+      Boolean(sunriseProp.published) &&
+      (!sunriseCms ||
+        (sunriseCms.publicationStatus === "PUBLISHED" && Boolean(sunriseCms.published)));
+
+    const sunriseCfg = runtimePropertyMealConfigs.find(
+      (c) =>
+        c.orgId === "org_sunrise_01" && c.propertyId === "prop_saltlake_01",
+    );
+    if (!sunrisePubliclyVisible || (sunriseCfg && !sunriseCfg.mealsServiceEnabled)) {
+      dto.weeklySchedule = [];
+    } else {
       // Project ONLY PUBLISHED Sunrise schedule entries into public weekly view (no drafts, pricing, residents, or attendance).
       const publishedSunrise = runtimeMealSchedules
         .filter(
           (entry) =>
+            entry.orgId === "org_sunrise_01" &&
             entry.propertyId === "prop_saltlake_01" &&
             entry.publishStatus === "PUBLISHED",
         )

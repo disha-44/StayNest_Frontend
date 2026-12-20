@@ -198,6 +198,16 @@ const RAW_SUNRISE_SERVICE_REQUESTS: Omit<OwnerServiceRequestDto, "orgId">[] = [
         timestampIso: "2026-12-09T11:30:00.000Z",
         actorLabel: "Vikram Chatterjee (Owner)",
       },
+      {
+        id: "sr_act_1004_3",
+        requestId: "sr_1004",
+        entryType: "WORK_NOTE",
+        action: "Work progress note added",
+        noteText:
+          "SEEDED_INTERNAL_WORK_NOTE: Vendor confirmed replacement rail stock arrives Wednesday.",
+        timestampIso: "2026-12-10T09:15:00.000Z",
+        actorLabel: "Vikram Chatterjee (Owner)",
+      },
     ],
     isDemoMock: true,
   },
@@ -438,4 +448,11 @@ export const MOCK_OWNER_SERVICE_REQUESTS: OwnerServiceRequestDto[] =
   RAW_SUNRISE_SERVICE_REQUESTS.map((req) => ({
     ...req,
     orgId: "org_sunrise_01",
+    createdByKind: "OWNER",
+    activityLog: req.activityLog.map((entry) => ({
+      ...entry,
+      authorKind: "OWNER",
+      visibility:
+        entry.entryType === "WORK_NOTE" ? "INTERNAL_ONLY" : "RESIDENT_VISIBLE",
+    })),
   }));

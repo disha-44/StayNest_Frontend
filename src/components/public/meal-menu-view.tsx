@@ -216,115 +216,125 @@ export function MealMenuView() {
       </div>
 
       {/* Mobile Day Picker + Stacked Meal Cards */}
-      <div className="space-y-4 md:hidden">
-        <div
-          className="flex gap-1.5 overflow-x-auto pb-1"
-          role="tablist"
-          aria-label="Select day of week"
-        >
-          {content.weeklySchedule.map((day) => {
-            const active = day.dayCode === activeMobileDay.dayCode;
-            return (
-              <button
-                key={day.dayCode}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setSelectedDayCode(day.dayCode)}
-                className={cn(
-                  "min-h-[44px] shrink-0 rounded-[12px] border px-3.5 py-2 text-xs font-bold transition-colors staynest-focus cursor-pointer",
-                  active
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : "border-border bg-card text-foreground hover:bg-muted",
-                )}
-              >
-                {day.dayLabel.slice(0, 3)}
-              </button>
-            );
-          })}
-        </div>
+      {activeMobileDay ? (
+        <>
+          <div className="space-y-4 md:hidden">
+            <div
+              className="flex gap-1.5 overflow-x-auto pb-1"
+              role="tablist"
+              aria-label="Select day of week"
+            >
+              {content.weeklySchedule.map((day) => {
+                const active = day.dayCode === activeMobileDay.dayCode;
+                return (
+                  <button
+                    key={day.dayCode}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSelectedDayCode(day.dayCode)}
+                    className={cn(
+                      "min-h-[44px] shrink-0 rounded-[12px] border px-3.5 py-2 text-xs font-bold transition-colors staynest-focus cursor-pointer",
+                      active
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-card text-foreground hover:bg-muted",
+                    )}
+                  >
+                    {day.dayLabel.slice(0, 3)}
+                  </button>
+                );
+              })}
+            </div>
 
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="text-lg">{activeMobileDay.dayLabel} Sample Menu</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {activeMobileDay.meals
-              .filter((m) => matchesDiet(m.dietType))
-              .map((meal) => (
-                <div
-                  key={`${activeMobileDay.dayCode}-${meal.slot}`}
-                  className="rounded-[12px] border border-border bg-muted/20 p-3.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-bold text-foreground">{meal.slotLabel}</span>
-                    <span
-                      className={cn(
-                        "rounded-full border px-2.5 py-0.5 text-[11px] font-semibold",
-                        getDietBadgeClass(meal.dietType),
-                      )}
-                    >
-                      {meal.dietLabel}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">
-                    {meal.timingLabel}
-                  </p>
-                  <p className="mt-1.5 text-xs leading-relaxed text-foreground/90">
-                    {meal.itemsSummary}
-                  </p>
-                </div>
-              ))}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Desktop Weekly Grid */}
-      <div className="hidden gap-4 md:grid lg:grid-cols-2">
-        {content.weeklySchedule.map((day) => {
-          const filteredMeals = day.meals.filter((m) => matchesDiet(m.dietType));
-          return (
-            <Card key={day.dayCode} className="overflow-hidden">
-              <CardHeader className="border-b border-border bg-muted/30 py-3.5">
-                <div className="flex items-center justify-between">
-                  <CardTitle className="text-lg">{day.dayLabel}</CardTitle>
-                  <Badge variant="neutral">Sample Cycle</Badge>
-                </div>
+            <Card>
+              <CardHeader className="pb-3">
+                <CardTitle className="text-lg">{activeMobileDay.dayLabel} Sample Menu</CardTitle>
               </CardHeader>
-              <CardContent className="divide-y divide-border/70 py-2">
-                {filteredMeals.map((meal) => (
-                  <div key={`${day.dayCode}-${meal.slot}`} className="space-y-1.5 py-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-baseline gap-2">
-                        <span className="text-sm font-bold text-foreground">
-                          {meal.slotLabel}
+              <CardContent className="space-y-3">
+                {activeMobileDay.meals
+                  .filter((m) => matchesDiet(m.dietType))
+                  .map((meal) => (
+                    <div
+                      key={`${activeMobileDay.dayCode}-${meal.slot}`}
+                      className="rounded-[12px] border border-border bg-muted/20 p-3.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-foreground">{meal.slotLabel}</span>
+                        <span
+                          className={cn(
+                            "rounded-full border px-2.5 py-0.5 text-[11px] font-semibold",
+                            getDietBadgeClass(meal.dietType),
+                          )}
+                        >
+                          {meal.dietLabel}
                         </span>
-                        <span className="text-xs text-muted-foreground">{meal.timingLabel}</span>
                       </div>
-                      <span
-                        className={cn(
-                          "rounded-full border px-2.5 py-0.5 text-[11px] font-semibold",
-                          getDietBadgeClass(meal.dietType),
-                        )}
-                      >
-                        {meal.dietLabel}
-                      </span>
+                      <p className="mt-0.5 text-[11px] font-medium text-muted-foreground">
+                        {meal.timingLabel}
+                      </p>
+                      <p className="mt-1.5 text-xs leading-relaxed text-foreground/90">
+                        {meal.itemsSummary}
+                      </p>
                     </div>
-                    <p className="text-xs leading-relaxed text-foreground/90 sm:text-sm">
-                      {meal.itemsSummary}
-                    </p>
-                  </div>
-                ))}
-                {filteredMeals.length === 0 && (
-                  <p className="py-4 text-xs text-muted-foreground">
-                    No meal slots match this dietary filter on {day.dayLabel}.
-                  </p>
-                )}
+                  ))}
               </CardContent>
             </Card>
-          );
-        })}
-      </div>
+          </div>
+
+          {/* Desktop Weekly Grid */}
+          <div className="hidden gap-4 md:grid lg:grid-cols-2">
+            {content.weeklySchedule.map((day) => {
+              const filteredMeals = day.meals.filter((m) => matchesDiet(m.dietType));
+              return (
+                <Card key={day.dayCode} className="overflow-hidden">
+                  <CardHeader className="border-b border-border bg-muted/30 py-3.5">
+                    <div className="flex items-center justify-between">
+                      <CardTitle className="text-lg">{day.dayLabel}</CardTitle>
+                      <Badge variant="neutral">Sample Cycle</Badge>
+                    </div>
+                  </CardHeader>
+                  <CardContent className="divide-y divide-border/70 py-2">
+                    {filteredMeals.map((meal) => (
+                      <div key={`${day.dayCode}-${meal.slot}`} className="space-y-1.5 py-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-baseline gap-2">
+                            <span className="text-sm font-bold text-foreground">
+                              {meal.slotLabel}
+                            </span>
+                            <span className="text-xs text-muted-foreground">{meal.timingLabel}</span>
+                          </div>
+                          <span
+                            className={cn(
+                              "rounded-full border px-2.5 py-0.5 text-[11px] font-semibold",
+                              getDietBadgeClass(meal.dietType),
+                            )}
+                          >
+                            {meal.dietLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs leading-relaxed text-foreground/90 sm:text-sm">
+                          {meal.itemsSummary}
+                        </p>
+                      </div>
+                    ))}
+                    {filteredMeals.length === 0 && (
+                      <p className="py-4 text-xs text-muted-foreground">
+                        No meal slots match this dietary filter on {day.dayLabel}.
+                      </p>
+                    )}
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        </>
+      ) : (
+        <Card>
+          <CardContent className="py-8 text-center text-sm text-muted-foreground">
+            Weekly sample meal schedules are currently unavailable for public display.
+          </CardContent>
+        </Card>
+      )}
     </div>
   );
 }

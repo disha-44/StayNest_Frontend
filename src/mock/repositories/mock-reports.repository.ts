@@ -4,7 +4,10 @@ import { getStatusPresentation } from "@/lib/constants/status";
 import { isValidCalendarIsoDate } from "@/lib/validations/public-search";
 import { resolveReportDateRange } from "@/lib/validations/reports";
 import { isServiceRequestUnresolved } from "@/lib/validations/service-request";
-import { MOCK_PROPERTIES } from "@/mock/data/seed";
+import {
+  hydrateRuntimeStore,
+  runtimeProperties,
+} from "@/mock/repositories/booking-inventory-store";
 import type { IReportsRepository } from "@/mock/repositories/interfaces";
 import { MockBookingRepository } from "@/mock/repositories/mock-booking.repository";
 import { MockFinanceRepository } from "@/mock/repositories/mock-finance.repository";
@@ -13,9 +16,16 @@ import { MockMealsRepository } from "@/mock/repositories/mock-meals.repository";
 import { MockResidentRepository } from "@/mock/repositories/mock-resident.repository";
 import { MockRoomCatalogRepository } from "@/mock/repositories/mock-repositories";
 import { MockServiceRequestRepository } from "@/mock/repositories/mock-service-request.repository";
+import {
+  hasCallerPermission,
+  requireOwnerOrStaffAccess,
+  type VerifiedCallerContext,
+} from "@/mock/repositories/tenant-context";
 import type { ApiResponse } from "@/types/api";
 import type {
+  FinanceCategoryTotalDto,
   MealSlotCode,
+  MonthlyFinancePointDto,
   OwnerBookingsResidentsReportDto,
   OwnerIncomeExpenseReportDto,
   OwnerInventoryReportDto,
@@ -24,6 +34,7 @@ import type {
   OwnerReportsQueryParams,
   OwnerReportsWorkspaceDto,
   OwnerServicesReportDto,
+  PropertySummaryDto,
   ReportBookingRowDto,
   ReportBookingTrendPointDto,
   ReportInventoryCategoryPointDto,
@@ -94,19 +105,136 @@ function formatShortDateLabel(isoDate: string): string {
   });
 }
 
+function stripInternalNotes<T extends { notes?: string }>(row: T): T {
+  const copy = { ...row };
+  delete copy.notes;
+  return copy;
+}
+
+function mergeMonthlySeries(
+  seriesList: MonthlyFinancePointDto[][],
+): MonthlyFinancePointDto[] {
+  const byMonth = new Map<string, MonthlyFinancePointDto>();
+  for (const list of seriesList) {
+    for (const pt of list) {
+      const existing = byMonth.get(pt.monthKey);
+      if (!existing) {
+        byMonth.set(pt.monthKey, { ...pt });
+      } else {
+        existing.income += pt.income;
+        existing.expenses += pt.expenses;
+        existing.netBalance += pt.netBalance;
+      }
+    }
+  }
+  return Array.from(byMonth.values());
+}
+
+function mergeCategoryTotals(
+  lists: FinanceCategoryTotalDto[][],
+): FinanceCategoryTotalDto[] {
+  const byCode = new Map<string, FinanceCategoryTotalDto>();
+  for (const list of lists) {
+    for (const cat of list) {
+      const existing = byCode.get(cat.categoryCode);
+      if (!existing) {
+        byCode.set(cat.categoryCode, { ...cat });
+      } else {
+        existing.totalAmount += cat.totalAmount;
+        existing.recordCount += cat.recordCount;
+      }
+    }
+  }
+  return Array.from(byCode.values()).sort(
+    (a, b) => b.totalAmount - a.totalAmount,
+  );
+}
+
 export class MockReportsRepository implements IReportsRepository {
   async getOwnerReportsWorkspace(
     params: OwnerReportsQueryParams,
   ): Promise<ApiResponse<OwnerReportsWorkspaceDto>> {
-    const property = MOCK_PROPERTIES.find((p) => p.id === params.propertyId);
-    if (!property) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: "Selected property could not be found.",
-        }),
-        requestId: generateRequestId("ERR"),
+    hydrateRuntimeStore();
+
+    const isOrgWide = params.propertyId === "ALL";
+    let caller: VerifiedCallerContext;
+    let targetProperties: PropertySummaryDto[];
+    let reportProperty: PropertySummaryDto;
+
+    if (isOrgWide) {
+      const access = requireOwnerOrStaffAccess({
+        requiredPermission: "report.export",
+      });
+      if (!access.ok) {
+        return {
+          success: false,
+          error: createApiErrorDetail(access.status, {
+            message: access.message,
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      caller = access.data.caller;
+      if (caller.propertyScopeMode !== "ALL_ORG_PROPERTIES") {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              "Organization-wide reports are restricted to callers with all-property access.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+
+      targetProperties = runtimeProperties.filter(
+        (p) => p.orgId === caller.orgId && p.status === "ACTIVE",
+      );
+      if (targetProperties.length === 0) {
+        return {
+          success: false,
+          error: createApiErrorDetail(404, {
+            message:
+              "No active properties found in your organization for reporting.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+
+      const totalRooms = targetProperties.reduce((s, p) => s + p.totalRooms, 0);
+      const totalBeds = targetProperties.reduce((s, p) => s + p.totalBeds, 0);
+      const availableBeds = targetProperties.reduce(
+        (s, p) => s + p.availableBeds,
+        0,
+      );
+      reportProperty = {
+        ...cloneData(targetProperties[0]),
+        id: "ALL",
+        name: `${caller.orgName} (All Active Properties)`,
+        code: "ALL-ACTIVE",
+        slug: "all-active-properties",
+        totalRooms,
+        totalBeds,
+        availableBeds,
       };
+    } else {
+      const access = requireOwnerOrStaffAccess({
+        propertyId: params.propertyId,
+        requiredPermission: "report.export",
+      });
+      if (!access.ok || !access.data.property) {
+        return {
+          success: false,
+          error: createApiErrorDetail(access.ok ? 403 : access.status, {
+            message: access.ok
+              ? "Unable to verify authorized property context."
+              : access.message,
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      caller = access.data.caller;
+      targetProperties = [access.data.property];
+      reportProperty = access.data.property;
     }
 
     const resolvedRange = resolveReportDateRange(
@@ -127,70 +255,103 @@ export class MockReportsRepository implements IReportsRepository {
 
     const { key: periodKey, label: periodLabel, fromDate, toDate } = resolvedRange;
 
-    // Fetch read-only aggregates concurrently from authoritative module repositories
-    const [
-      roomsRes,
-      bookingsRes,
-      inquiriesRes,
-      residentsRes,
-      financeRes,
-      inventoryRes,
-      servicesRes,
-      mealsRes,
-    ] = await Promise.all([
-      roomRepo.listOwnerRooms({ propertyId: property.id, pageSize: 100 }),
-      bookingRepo.listOwnerBookings({ propertyId: property.id, pageSize: 100 }),
-      bookingRepo.listPropertyInquiries(property.id),
-      residentRepo.listOwnerResidents({ propertyId: property.id, pageSize: 100 }),
-      financeRepo.listOwnerFinance({
-        propertyId: property.id,
-        period: "CUSTOM",
-        customDateFrom: fromDate,
-        customDateTo: toDate,
-        paymentDateFrom: fromDate,
-        paymentDateTo: toDate,
-        expenseDateFrom: fromDate,
-        expenseDateTo: toDate,
-        pageSize: 100,
-      }),
-      inventoryRepo.listOwnerInventory({
-        propertyId: property.id,
-        pageSize: 100,
-      }),
-      serviceRepo.listOwnerServiceRequests({
-        propertyId: property.id,
-        reportedDateFrom: fromDate,
-        reportedDateTo: toDate,
-        pageSize: 100,
-      }),
-      mealsRepo.getOwnerMealsWorkspace({
-        propertyId: property.id,
-      }),
-    ]);
+    const canViewFinance = hasCallerPermission(caller, "invoice.issue");
 
-    if (
-      !roomsRes.success ||
-      !bookingsRes.success ||
-      !inquiriesRes.success ||
-      !residentsRes.success ||
-      !financeRes.success ||
-      !inventoryRes.success ||
-      !servicesRes.success ||
-      !mealsRes.success
-    ) {
-      return {
-        success: false,
-        error: createApiErrorDetail(500, {
-          message: "One or more source modules could not be loaded for reporting.",
-        }),
-        requestId: generateRequestId("ERR"),
-      };
+    // Fetch read-only aggregates concurrently from authoritative module repositories
+    const perPropertyResults = await Promise.all(
+      targetProperties.map(async (prop) => {
+        const [
+          roomsRes,
+          bookingsRes,
+          inquiriesRes,
+          residentsRes,
+          financeRes,
+          inventoryRes,
+          servicesRes,
+          mealsRes,
+        ] = await Promise.all([
+          roomRepo.listOwnerRooms({ propertyId: prop.id, pageSize: 100 }),
+          bookingRepo.listOwnerBookings({ propertyId: prop.id, pageSize: 100 }),
+          bookingRepo.listPropertyInquiries(prop.id),
+          residentRepo.listOwnerResidents({ propertyId: prop.id, pageSize: 100 }),
+          canViewFinance
+            ? financeRepo.listOwnerFinance({
+                propertyId: prop.id,
+                period: "CUSTOM",
+                customDateFrom: fromDate,
+                customDateTo: toDate,
+                paymentDateFrom: fromDate,
+                paymentDateTo: toDate,
+                expenseDateFrom: fromDate,
+                expenseDateTo: toDate,
+                pageSize: 100,
+              })
+            : Promise.resolve(null),
+          inventoryRepo.listOwnerInventory({
+            propertyId: prop.id,
+            pageSize: 100,
+          }),
+          serviceRepo.listOwnerServiceRequests({
+            propertyId: prop.id,
+            reportedDateFrom: fromDate,
+            reportedDateTo: toDate,
+            pageSize: 100,
+          }),
+          mealsRepo.getOwnerMealsWorkspace({
+            propertyId: prop.id,
+          }),
+        ]);
+        return {
+          roomsRes,
+          bookingsRes,
+          inquiriesRes,
+          residentsRes,
+          financeRes,
+          inventoryRes,
+          servicesRes,
+          mealsRes,
+        };
+      }),
+    );
+
+    let incomeExpensesRestricted = !canViewFinance;
+    for (const bundle of perPropertyResults) {
+      const checks = [
+        bundle.roomsRes,
+        bundle.bookingsRes,
+        bundle.inquiriesRes,
+        bundle.residentsRes,
+        bundle.inventoryRes,
+        bundle.servicesRes,
+        bundle.mealsRes,
+      ];
+      const failed = checks.find((r) => !r.success);
+      if (failed && !failed.success) {
+        return {
+          success: false,
+          error: failed.error,
+          requestId: failed.requestId,
+        };
+      }
+      if (bundle.financeRes && !bundle.financeRes.success) {
+        if (bundle.financeRes.error.status === 403) {
+          incomeExpensesRestricted = true;
+        } else {
+          return {
+            success: false,
+            error: bundle.financeRes.error,
+            requestId: bundle.financeRes.requestId,
+          };
+        }
+      }
     }
 
     // -------------------------------------------------------------------------
     // 1. Occupancy & Rooms (strictly bed-state snapshot; Held/Blocked != Occupied)
     // -------------------------------------------------------------------------
-    const rawRooms = roomsRes.data.items;
+    const rawRooms = perPropertyResults
+      .flatMap((b) => (b.roomsRes.success ? b.roomsRes.data.items : []))
+      .filter((room) => room.orgId === caller.orgId);
     const roomRows: ReportRoomOccupancyRowDto[] = rawRooms.map((room) => {
       const totalBeds = room.beds.length;
       const occupiedBeds = room.beds.filter((b) => b.state === "OCCUPIED").length;
@@ -271,12 +432,20 @@ export class MockReportsRepository implements IReportsRepository {
     // -------------------------------------------------------------------------
     // 2. Bookings (created in period) & Residents (deduplicated + privacy-safe)
     // -------------------------------------------------------------------------
-    const periodBookings = bookingsRes.data.items.filter((b) =>
-      isWithinRange(b.createdAtIso, fromDate, toDate),
-    );
-    const periodInquiries = inquiriesRes.data.filter((inq) =>
-      isWithinRange(inq.createdAtIso, fromDate, toDate),
-    );
+    const periodBookings = perPropertyResults
+      .flatMap((b) => (b.bookingsRes.success ? b.bookingsRes.data.items : []))
+      .filter(
+        (b) =>
+          b.orgId === caller.orgId &&
+          isWithinRange(b.createdAtIso, fromDate, toDate),
+      );
+    const periodInquiries = perPropertyResults
+      .flatMap((b) => (b.inquiriesRes.success ? b.inquiriesRes.data : []))
+      .filter(
+        (inq) =>
+          (!inq.orgId || inq.orgId === caller.orgId) &&
+          isWithinRange(inq.createdAtIso, fromDate, toDate),
+      );
 
     const bookingStatusCounts = new Map<string, number>();
     for (const b of periodBookings) {
@@ -342,7 +511,10 @@ export class MockReportsRepository implements IReportsRepository {
 
     // Deduplicate residents strictly by ID
     const uniqueResidentMap = new Map(
-      residentsRes.data.items.map((res) => [res.id, res]),
+      perPropertyResults
+        .flatMap((b) => (b.residentsRes.success ? b.residentsRes.data.items : []))
+        .filter((res) => res.orgId === caller.orgId)
+        .map((res) => [res.id, res]),
     );
     const uniqueResidents = Array.from(uniqueResidentMap.values());
 
@@ -433,10 +605,57 @@ export class MockReportsRepository implements IReportsRepository {
     };
 
     // -------------------------------------------------------------------------
-    // 3. Income & Expenses (directly reconciled with Finance repository)
+    // 3. Income & Expenses (directly reconciled with Finance repository;
+    //    strictly gated by `invoice.issue` at report-section level)
     // -------------------------------------------------------------------------
-    const fin = financeRes.data;
-    const validPayments = fin.payments.filter(
+    const financePayloads = incomeExpensesRestricted
+      ? []
+      : perPropertyResults
+          .map((b) =>
+            b.financeRes && b.financeRes.success ? b.financeRes.data : null,
+          )
+          .filter((x): x is NonNullable<typeof x> => x !== null);
+
+    const rawPayments = financePayloads
+      .flatMap((f) => f.payments)
+      .filter((p) => p.orgId === caller.orgId);
+    const rawExpenses = financePayloads
+      .flatMap((f) => f.expenses)
+      .filter((e) => e.orgId === caller.orgId);
+    const sanitizedPaymentRows = rawPayments.map(stripInternalNotes);
+    const sanitizedExpenseRows = rawExpenses.map(stripInternalNotes);
+
+    const totalIncomeCollected = financePayloads.reduce(
+      (sum, f) => sum + f.summary.totalIncomeCollected,
+      0,
+    );
+    const totalExpensesPaid = financePayloads.reduce(
+      (sum, f) => sum + f.summary.totalExpensesPaid,
+      0,
+    );
+    const pendingExpensesTotal = financePayloads.reduce(
+      (sum, f) => sum + f.summary.pendingExpensesTotal,
+      0,
+    );
+    const pendingExpensesCount = financePayloads.reduce(
+      (sum, f) => sum + f.summary.pendingExpensesCount,
+      0,
+    );
+    const netOperatingBalance = financePayloads.reduce(
+      (sum, f) => sum + f.summary.netOperatingBalance,
+      0,
+    );
+    const outstandingRentTotal = financePayloads.reduce(
+      (sum, f) => sum + f.summary.outstandingRentTotal,
+      0,
+    );
+    const unpaidAndPartialCount = financePayloads.reduce(
+      (sum, f) =>
+        sum + f.summary.unpaidObligationsCount + f.summary.partialObligationsCount,
+      0,
+    );
+
+    const validPayments = rawPayments.filter(
       (p) => p.recordedStatus === "RECORDED",
     );
     const rentCollected = validPayments
@@ -447,7 +666,7 @@ export class MockReportsRepository implements IReportsRepository {
       .reduce((sum, p) => sum + p.amount, 0);
     const otherIncomeCollected = Math.max(
       0,
-      fin.summary.totalIncomeCollected - rentCollected - depositCollected,
+      totalIncomeCollected - rentCollected - depositCollected,
     );
 
     const modeMap = new Map<string, ReportPaymentModePointDto>();
@@ -463,34 +682,72 @@ export class MockReportsRepository implements IReportsRepository {
       modeMap.set(p.paymentModeCode, existing);
     }
 
-    const incomeExpenses: OwnerIncomeExpenseReportDto = {
-      scopeLabel: `Finance Ledger (${periodLabel})`,
-      depositNotice:
-        "Security deposits are reported separately from monthly rent collections. Pending expenses and refunded/cancelled bookings remain excluded from Net Operating Balance and Outstanding Rent.",
-      totalIncomeCollected: fin.summary.totalIncomeCollected,
-      rentCollected,
-      depositCollected,
-      otherIncomeCollected,
-      totalExpensesPaid: fin.summary.totalExpensesPaid,
-      pendingExpensesTotal: fin.summary.pendingExpensesTotal,
-      pendingExpensesCount: fin.summary.pendingExpensesCount,
-      netOperatingBalance: fin.summary.netOperatingBalance,
-      outstandingRentTotal: fin.summary.outstandingRentTotal,
-      unpaidObligationsCount:
-        fin.summary.unpaidObligationsCount + fin.summary.partialObligationsCount,
-      monthlySeries: fin.monthlySeries,
-      collectionsByMode: Array.from(modeMap.values()),
-      incomeByCategory: fin.incomeByCategory,
-      expensesByCategory: fin.expensesByCategory,
-      paymentRows: fin.payments,
-      expenseRows: fin.expenses,
-    };
+    const incomeExpenses: OwnerIncomeExpenseReportDto = incomeExpensesRestricted
+      ? {
+          scopeLabel: `Finance Ledger (${periodLabel}) — Restricted`,
+          depositNotice:
+            "Financial figures, collections, expenses, and ledger exports require Finance permission (invoice.issue).",
+          isRestricted: true,
+          restrictedReason:
+            "Financial reporting is restricted for your role (requires invoice.issue). Operational reports remain accessible for your assigned property scope.",
+          totalIncomeCollected: 0,
+          rentCollected: 0,
+          depositCollected: 0,
+          otherIncomeCollected: 0,
+          totalExpensesPaid: 0,
+          pendingExpensesTotal: 0,
+          pendingExpensesCount: 0,
+          netOperatingBalance: 0,
+          outstandingRentTotal: 0,
+          unpaidObligationsCount: 0,
+          monthlySeries: [],
+          collectionsByMode: [],
+          incomeByCategory: [],
+          expensesByCategory: [],
+          paymentRows: [],
+          expenseRows: [],
+        }
+      : {
+          scopeLabel: `Finance Ledger (${periodLabel})`,
+          depositNotice:
+            "Security deposits are reported separately from monthly rent collections. Pending expenses and refunded/cancelled bookings remain excluded from Net Operating Balance and Outstanding Rent.",
+          isRestricted: false,
+          totalIncomeCollected,
+          rentCollected,
+          depositCollected,
+          otherIncomeCollected,
+          totalExpensesPaid,
+          pendingExpensesTotal,
+          pendingExpensesCount,
+          netOperatingBalance,
+          outstandingRentTotal,
+          unpaidObligationsCount: unpaidAndPartialCount,
+          monthlySeries: mergeMonthlySeries(
+            financePayloads.map((f) => f.monthlySeries),
+          ),
+          collectionsByMode: Array.from(modeMap.values()),
+          incomeByCategory: mergeCategoryTotals(
+            financePayloads.map((f) => f.incomeByCategory),
+          ),
+          expensesByCategory: mergeCategoryTotals(
+            financePayloads.map((f) => f.expensesByCategory),
+          ),
+          paymentRows: sanitizedPaymentRows,
+          expenseRows: sanitizedExpenseRows,
+        };
 
     // -------------------------------------------------------------------------
     // 4. Inventory (Current stock snapshot + period-filtered stock ledger)
     // -------------------------------------------------------------------------
-    const invItems = inventoryRes.data.allPropertyItems;
-    const allTransactions = inventoryRes.data.transactions;
+    const inventoryPayloads = perPropertyResults
+      .map((b) => (b.inventoryRes.success ? b.inventoryRes.data : null))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const invItems = inventoryPayloads
+      .flatMap((inv) => inv.allPropertyItems)
+      .filter((item) => item.orgId === caller.orgId);
+    const allTransactions = inventoryPayloads
+      .flatMap((inv) => inv.transactions)
+      .filter((tx) => tx.orgId === caller.orgId);
 
     const ledgerSumByItem = new Map<string, number>();
     for (const tx of allTransactions) {
@@ -538,6 +795,7 @@ export class MockReportsRepository implements IReportsRepository {
     const periodMovements = allTransactions.filter((tx) =>
       isWithinRange(tx.transactionDate, fromDate, toDate),
     );
+    const sanitizedMovementRows = periodMovements.map(stripInternalNotes);
     const stockInUnitsInPeriod = periodMovements
       .filter((tx) => tx.transactionType === "STOCK_IN" || tx.transactionType === "OPENING")
       .reduce((sum, tx) => sum + tx.quantityDelta, 0);
@@ -548,30 +806,52 @@ export class MockReportsRepository implements IReportsRepository {
       .filter((tx) => tx.transactionType === "ADJUSTMENT")
       .reduce((sum, tx) => sum + tx.quantityDelta, 0);
 
+    const costedSummaries = inventoryPayloads
+      .map((inv) => inv.summary.totalStockValue)
+      .filter((val): val is number => val !== null);
+    const aggregatedStockValue =
+      costedSummaries.length > 0
+        ? costedSummaries.reduce((sum, val) => sum + val, 0)
+        : null;
+
     const inventory: OwnerInventoryReportDto = {
       stockSnapshotNote:
         "Stock balances reflect current reconciled item quantities; movements below are filtered by the selected reporting period. Costed inventory valuation is separate from Finance expenses.",
       movementsScopeLabel: `Stock Movements (${periodLabel})`,
-      totalItems: inventoryRes.data.summary.totalItems,
-      activeItemsCount: inventoryRes.data.summary.activeItemsCount,
-      lowStockCount: inventoryRes.data.summary.lowStockCount,
-      outOfStockCount: inventoryRes.data.summary.outOfStockCount,
+      totalItems: inventoryPayloads.reduce(
+        (sum, inv) => sum + inv.summary.totalItems,
+        0,
+      ),
+      activeItemsCount: inventoryPayloads.reduce(
+        (sum, inv) => sum + inv.summary.activeItemsCount,
+        0,
+      ),
+      lowStockCount: inventoryPayloads.reduce(
+        (sum, inv) => sum + inv.summary.lowStockCount,
+        0,
+      ),
+      outOfStockCount: inventoryPayloads.reduce(
+        (sum, inv) => sum + inv.summary.outOfStockCount,
+        0,
+      ),
       reconciledItemsCount: reconciliationRows.filter((r) => r.isReconciled).length,
       mismatchedItemsCount: reconciliationRows.filter((r) => !r.isReconciled).length,
-      costedStockValue: inventoryRes.data.summary.totalStockValue,
+      costedStockValue: aggregatedStockValue,
       periodMovementsCount: periodMovements.length,
       stockInUnitsInPeriod,
       stockOutUnitsInPeriod,
       adjustmentNetInPeriod,
       stockByCategory: Array.from(catInvMap.values()),
       reconciliationRows,
-      movementRows: periodMovements,
+      movementRows: sanitizedMovementRows,
     };
 
     // -------------------------------------------------------------------------
     // 5. Services & Maintenance (period-filtered by reportedDate)
     // -------------------------------------------------------------------------
-    const periodRequests = servicesRes.data.items;
+    const periodRequests = perPropertyResults
+      .flatMap((b) => (b.servicesRes.success ? b.servicesRes.data.items : []))
+      .filter((req) => req.orgId === caller.orgId);
     const srvCatMap = new Map<string, ReportServiceCategoryPointDto>();
     const srvStatusMap = new Map<string, number>();
 
@@ -644,22 +924,32 @@ export class MockReportsRepository implements IReportsRepository {
     // -------------------------------------------------------------------------
     // 6. Meals & Dining (Explicit attendance only, respects mealsServiceEnabled)
     // -------------------------------------------------------------------------
-    const ml = mealsRes.data;
-    const enabled = ml.config.mealsServiceEnabled;
-    const periodSchedules = enabled
-      ? ml.schedules.filter((s) =>
+    const mealsPayloads = perPropertyResults
+      .map((b) => (b.mealsRes.success ? b.mealsRes.data : null))
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const enabledMealsPayloads = mealsPayloads.filter(
+      (ml) => ml.config.mealsServiceEnabled,
+    );
+    const enabled = enabledMealsPayloads.length > 0;
+    const periodSchedules = enabledMealsPayloads.flatMap((ml) =>
+      ml.schedules.filter(
+        (s) =>
+          s.orgId === caller.orgId &&
           isWithinRange(s.scheduleDate, fromDate, toDate),
-        )
-      : [];
-    const periodAttendance = enabled
-      ? ml.attendance.filter((a) =>
+      ),
+    );
+    const periodAttendance = enabledMealsPayloads.flatMap((ml) =>
+      ml.attendance.filter(
+        (a) =>
+          a.orgId === caller.orgId &&
           isWithinRange(a.attendanceDate, fromDate, toDate),
-        )
-      : [];
+      ),
+    );
+    const sanitizedAttendanceRows = periodAttendance.map(stripInternalNotes);
 
     const slotOrder: MealSlotCode[] = ["BREAKFAST", "LUNCH", "SNACKS", "DINNER"];
     const slotLabels = new Map(
-      ml.slotOptions.map((o) => [o.code, o.label]),
+      mealsPayloads.flatMap((ml) => ml.slotOptions).map((o) => [o.code, o.label]),
     );
     const attendanceBySlot: ReportMealSlotAttendancePointDto[] = slotOrder.map(
       (slotCode) => {
@@ -703,9 +993,18 @@ export class MockReportsRepository implements IReportsRepository {
     const meals: OwnerMealsReportDto = {
       scopeLabel: `Meals & Attendance (${periodLabel})`,
       mealsServiceEnabled: enabled,
-      activePlansCount: enabled ? ml.summary.activePlansCount : 0,
-      activeSubscriptionsCount: enabled ? ml.summary.activeSubscriptionsCount : 0,
-      pausedSubscriptionsCount: enabled ? ml.summary.pausedSubscriptionsCount : 0,
+      activePlansCount: enabledMealsPayloads.reduce(
+        (sum, ml) => sum + ml.summary.activePlansCount,
+        0,
+      ),
+      activeSubscriptionsCount: enabledMealsPayloads.reduce(
+        (sum, ml) => sum + ml.summary.activeSubscriptionsCount,
+        0,
+      ),
+      pausedSubscriptionsCount: enabledMealsPayloads.reduce(
+        (sum, ml) => sum + ml.summary.pausedSubscriptionsCount,
+        0,
+      ),
       scheduledMealsInPeriod: periodSchedules.length,
       publishedMealsInPeriod: periodSchedules.filter(
         (s) => s.publishStatus === "PUBLISHED",
@@ -725,12 +1024,12 @@ export class MockReportsRepository implements IReportsRepository {
       ).length,
       attendanceBySlot,
       attendanceTrendByDate,
-      attendanceRows: periodAttendance,
+      attendanceRows: sanitizedAttendanceRows,
     };
 
     return buildSuccess(
       {
-        property: cloneData(property),
+        property: cloneData(reportProperty),
         period: {
           key: periodKey,
           label: periodLabel,
@@ -745,7 +1044,7 @@ export class MockReportsRepository implements IReportsRepository {
         services,
         meals,
       },
-      { propertyId: property.id },
+      { propertyId: reportProperty.id, orgId: caller.orgId },
     );
   }
 }
