@@ -27,6 +27,7 @@ import {
   executeWithStoreRollback,
   listOrgScopedMasters,
   snapshotArrayStore,
+  snapshotRecordStore,
   TenantIdempotencyCache,
 } from "@/mock/repositories/repository-utils";
 import {
@@ -34,6 +35,7 @@ import {
   authorizePortalAccess,
   canCallerAccessProperty,
   OPERATIONAL_STAFF_PORTAL_ROLES,
+  OWNER_OR_STAFF_ROLES,
   requireOwnerOrStaffAccess,
   requireResidentAccess,
   resolveCallerContext,
@@ -44,7 +46,6 @@ import {
   MOCK_DYNAMIC_MASTER_CATEGORIES,
   MOCK_PLATFORM_ADMIN_ACCOUNT,
   MOCK_REVENUE_TREND_BY_PROPERTY,
-  MOCK_STAFF_SUMMARY,
 } from "@/mock/data/seed";
 import type {
   IAuthSessionRepository,
@@ -926,9 +927,6 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
         isServiceRequestUnresolved(req.status),
     ).length;
 
-    const isSeedPrimary = property.id === "prop_saltlake_01";
-    const isSeedSecondary = property.id === "prop_newtown_02";
-
     const propPaymentsCollected = runtimePayments
       .filter(
         (p) =>
@@ -963,18 +961,10 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
         i.currentStock <= i.reorderLevel,
     ).length;
 
-    const arrivalsCount = isSeedPrimary ? 3 : isSeedSecondary ? 1 : propArrivals;
-    const lowStockCount = isSeedPrimary ? 2 : isSeedSecondary ? 1 : propLowStock;
-    const collectedThisMonth = isSeedPrimary
-      ? 298500
-      : isSeedSecondary
-        ? 184000
-        : propPaymentsCollected;
-    const outstandingBalance = isSeedPrimary
-      ? 43500
-      : isSeedSecondary
-        ? 19200
-        : propOutstanding;
+    const arrivalsCount = propArrivals;
+    const lowStockCount = propLowStock;
+    const collectedThisMonth = propPaymentsCollected;
+    const outstandingBalance = propOutstanding;
     const revenueTrend = MOCK_REVENUE_TREND_BY_PROPERTY[property.id] ?? [
       {
         monthLabel: "Dec",
@@ -1187,9 +1177,7 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
     }
     const property = propCheck.data;
 
-    const isSeedStaff =
-      caller.userId === "usr_staff_01" && property.id === "prop_saltlake_01";
-    const dynamicAssignments = runtimeServiceRequests
+    const assignments = runtimeServiceRequests
       .filter(
         (sr) =>
           sr.propertyId === property.id &&
@@ -1217,17 +1205,11 @@ export class MockPortalOverviewRepository implements IPortalOverviewRepository {
               : 0,
       }));
 
-    const assignments = isSeedStaff
-      ? cloneData(MOCK_STAFF_SUMMARY.assignments)
-      : dynamicAssignments;
-
     const summary: StaffPortalSummaryDto = {
       staffName: caller.displayName,
       roleLabel: caller.role.replaceAll("_", " "),
       propertyName: property.name,
-      shiftLabel: isSeedStaff
-        ? MOCK_STAFF_SUMMARY.shiftLabel
-        : "Active shift · Assigned property queue",
+      shiftLabel: "Morning shift · Assigned property queue",
       completedTasks: assignments.filter((a) => a.status === "COMPLETED").length,
       totalTasks: assignments.length,
       assignments,
@@ -1408,6 +1390,15 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
     return buildSuccess(accounts);
   }
 
+  private captureSessionSnapshots() {
+    return [
+      snapshotRecordStore(
+        runtimeActiveSessionState as unknown as Record<string, unknown>,
+      ),
+      snapshotRecordStore(runtimeResidentSessionState),
+    ];
+  }
+
   async switchDemoAccount(accountId: string): Promise<ApiResponse<UserSessionDto>> {
     hydrateRuntimeStore();
     const cleanId = accountId.trim();
@@ -1423,16 +1414,31 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
 
     // 1. Platform Admin test session
     if (cleanId === MOCK_PLATFORM_ADMIN_ACCOUNT.userId) {
-      runtimeActiveSessionState.accountKind = "PLATFORM_ADMIN";
-      runtimeActiveSessionState.userId = MOCK_PLATFORM_ADMIN_ACCOUNT.userId;
-      runtimeActiveSessionState.orgId = "platform";
-      runtimeActiveSessionState.membershipId = null;
-      runtimeActiveSessionState.residentId = null;
-      runtimeActiveSessionState.activePropertyId = null;
-      runtimeActiveSessionState.isPlatformSuperAdmin = true;
-      runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
-      runtimeResidentSessionState.activeResidentId = null;
-      persistRuntimeActiveSession();
+      try {
+        executeWithStoreRollback(this.captureSessionSnapshots(), () => {
+          runtimeActiveSessionState.accountKind = "PLATFORM_ADMIN";
+          runtimeActiveSessionState.userId = MOCK_PLATFORM_ADMIN_ACCOUNT.userId;
+          runtimeActiveSessionState.orgId = "platform";
+          runtimeActiveSessionState.membershipId = null;
+          runtimeActiveSessionState.residentId = null;
+          runtimeActiveSessionState.activePropertyId = null;
+          runtimeActiveSessionState.isPlatformSuperAdmin = true;
+          runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+          runtimeResidentSessionState.activeResidentId = null;
+          persistRuntimeActiveSession();
+        });
+      } catch (error) {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              error instanceof Error
+                ? error.message
+                : "Failed to persist demo session switch.",
+          }),
+          requestId: generateRequestId("AUTH"),
+        };
+      }
       return this.getActiveDemoSession();
     }
 
@@ -1446,6 +1452,19 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
           success: false,
           error: createApiErrorDetail(403, {
             message: `Cannot activate membership (${membership.status.toLowerCase()}).`,
+          }),
+          requestId: generateRequestId("AUTH"),
+        };
+      }
+      if (
+        membership.role === "PLATFORM_SUPER_ADMIN" ||
+        membership.permissions.includes("platform.manage") ||
+        !OWNER_OR_STAFF_ROLES.has(membership.role)
+      ) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message: `Role "${membership.role}" is not permitted for workspace demo session switching.`,
           }),
           requestId: generateRequestId("AUTH"),
         };
@@ -1468,16 +1487,31 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
               orgProps.some((p) => p.id === id),
             ) ?? null;
 
-      runtimeActiveSessionState.accountKind = "ORG_MEMBER";
-      runtimeActiveSessionState.userId = membership.userId;
-      runtimeActiveSessionState.orgId = org.id;
-      runtimeActiveSessionState.membershipId = membership.membershipId;
-      runtimeActiveSessionState.residentId = null;
-      runtimeActiveSessionState.activePropertyId = firstPermitted;
-      runtimeActiveSessionState.isPlatformSuperAdmin = false;
-      runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
-      runtimeResidentSessionState.activeResidentId = null;
-      persistRuntimeActiveSession();
+      try {
+        executeWithStoreRollback(this.captureSessionSnapshots(), () => {
+          runtimeActiveSessionState.accountKind = "ORG_MEMBER";
+          runtimeActiveSessionState.userId = membership.userId;
+          runtimeActiveSessionState.orgId = org.id;
+          runtimeActiveSessionState.membershipId = membership.membershipId;
+          runtimeActiveSessionState.residentId = null;
+          runtimeActiveSessionState.activePropertyId = firstPermitted;
+          runtimeActiveSessionState.isPlatformSuperAdmin = false;
+          runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+          runtimeResidentSessionState.activeResidentId = null;
+          persistRuntimeActiveSession();
+        });
+      } catch (error) {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              error instanceof Error
+                ? error.message
+                : "Failed to persist demo session switch.",
+          }),
+          requestId: generateRequestId("AUTH"),
+        };
+      }
       return this.getActiveDemoSession();
     }
 
@@ -1498,16 +1532,31 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
 
   async clearDemoSession(): Promise<ApiResponse<{ cleared: true }>> {
     hydrateRuntimeStore();
-    runtimeActiveSessionState.accountKind = "NONE";
-    runtimeActiveSessionState.userId = null;
-    runtimeActiveSessionState.orgId = null;
-    runtimeActiveSessionState.membershipId = null;
-    runtimeActiveSessionState.residentId = null;
-    runtimeActiveSessionState.activePropertyId = null;
-    runtimeActiveSessionState.isPlatformSuperAdmin = false;
-    runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
-    runtimeResidentSessionState.activeResidentId = null;
-    persistRuntimeActiveSession();
+    try {
+      executeWithStoreRollback(this.captureSessionSnapshots(), () => {
+        runtimeActiveSessionState.accountKind = "NONE";
+        runtimeActiveSessionState.userId = null;
+        runtimeActiveSessionState.orgId = null;
+        runtimeActiveSessionState.membershipId = null;
+        runtimeActiveSessionState.residentId = null;
+        runtimeActiveSessionState.activePropertyId = null;
+        runtimeActiveSessionState.isPlatformSuperAdmin = false;
+        runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
+        runtimeResidentSessionState.activeResidentId = null;
+        persistRuntimeActiveSession();
+      });
+    } catch (error) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to persist logout state.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
     return buildSuccess({ cleared: true });
   }
 
@@ -1519,7 +1568,8 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
         (r) =>
           (demoIds.has(r.id) ||
             (r.origin === "BOOKING" && r.residentStatus === "ACTIVE")) &&
-          r.residentStatus !== "CANCELLED",
+          r.residentStatus !== "CANCELLED" &&
+          r.residentStatus !== "INACTIVE",
       )
       .map((r) => {
         const parts = r.fullName.trim().split(/\s+/);
@@ -1550,14 +1600,34 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
     residentId: string,
   ): Promise<ApiResponse<UserSessionDto>> {
     hydrateRuntimeStore();
-    const found = runtimeResidents.find(
-      (r) => r.id === residentId.trim() && r.residentStatus !== "CANCELLED",
-    );
+    const cleanResidentId = residentId.trim();
+    if (!cleanResidentId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Resident identifier is required before switching session.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+    const found = runtimeResidents.find((r) => r.id === cleanResidentId);
     if (!found) {
       return {
         success: false,
         error: createApiErrorDetail(404, {
-          message: "Selected demo resident account does not exist or is inactive.",
+          message: "Selected demo resident account does not exist.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+    if (
+      found.residentStatus === "CANCELLED" ||
+      found.residentStatus === "INACTIVE"
+    ) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: `Selected resident account is ${found.residentStatus.toLowerCase()} and cannot sign in.`,
         }),
         requestId: generateRequestId("AUTH"),
       };
@@ -1572,33 +1642,75 @@ export class MockAuthSessionRepository implements IAuthSessionRepository {
         requestId: generateRequestId("AUTH"),
       };
     }
-    runtimeResidentSessionState.activeResidentId = found.id;
-    runtimeActiveSessionState.accountKind = "RESIDENT";
-    runtimeActiveSessionState.userId = `usr_${found.id}`;
-    runtimeActiveSessionState.orgId = found.orgId;
-    runtimeActiveSessionState.membershipId = null;
-    runtimeActiveSessionState.residentId = found.id;
-    runtimeActiveSessionState.activePropertyId = found.propertyId;
-    runtimeActiveSessionState.isPlatformSuperAdmin = false;
-    runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
-    persistRuntimeActiveSession();
+    const prop = runtimeProperties.find(
+      (p) => p.id === found.propertyId && p.orgId === found.orgId,
+    );
+    if (!prop) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message: "Resident property record could not be verified within organization scope.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
+    try {
+      executeWithStoreRollback(this.captureSessionSnapshots(), () => {
+        runtimeResidentSessionState.activeResidentId = found.id;
+        runtimeActiveSessionState.accountKind = "RESIDENT";
+        runtimeActiveSessionState.userId = `usr_${found.id}`;
+        runtimeActiveSessionState.orgId = found.orgId;
+        runtimeActiveSessionState.membershipId = null;
+        runtimeActiveSessionState.residentId = found.id;
+        runtimeActiveSessionState.activePropertyId = prop.id;
+        runtimeActiveSessionState.isPlatformSuperAdmin = false;
+        runtimeActiveSessionState.sessionOrigin = "EXPLICIT_SWITCH";
+        persistRuntimeActiveSession();
+      });
+    } catch (error) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to persist resident session switch.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
+    }
     return this.getActiveDemoSession();
   }
 
   async clearDemoResidentSession(): Promise<ApiResponse<{ cleared: true }>> {
     hydrateRuntimeStore();
-    runtimeResidentSessionState.activeResidentId = null;
-    if (runtimeActiveSessionState.accountKind === "RESIDENT") {
-      runtimeActiveSessionState.accountKind = "NONE";
-      runtimeActiveSessionState.userId = null;
-      runtimeActiveSessionState.orgId = null;
-      runtimeActiveSessionState.membershipId = null;
-      runtimeActiveSessionState.residentId = null;
-      runtimeActiveSessionState.activePropertyId = null;
-      runtimeActiveSessionState.isPlatformSuperAdmin = false;
-      runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
+    try {
+      executeWithStoreRollback(this.captureSessionSnapshots(), () => {
+        runtimeResidentSessionState.activeResidentId = null;
+        if (runtimeActiveSessionState.accountKind === "RESIDENT") {
+          runtimeActiveSessionState.accountKind = "NONE";
+          runtimeActiveSessionState.userId = null;
+          runtimeActiveSessionState.orgId = null;
+          runtimeActiveSessionState.membershipId = null;
+          runtimeActiveSessionState.residentId = null;
+          runtimeActiveSessionState.activePropertyId = null;
+          runtimeActiveSessionState.isPlatformSuperAdmin = false;
+          runtimeActiveSessionState.sessionOrigin = "LOGGED_OUT";
+        }
+        persistRuntimeResidentSession();
+      });
+    } catch (error) {
+      return {
+        success: false,
+        error: createApiErrorDetail(500, {
+          message:
+            error instanceof Error
+              ? error.message
+              : "Failed to clear resident session.",
+        }),
+        requestId: generateRequestId("AUTH"),
+      };
     }
-    persistRuntimeResidentSession();
     return buildSuccess({ cleared: true });
   }
 }

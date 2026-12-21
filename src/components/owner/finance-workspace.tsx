@@ -137,12 +137,13 @@ export function FinanceWorkspace() {
 
   const activeProperty =
     properties.find((p) => p.id === selectedPropertyId) ?? properties[0];
-  const propertyId = activeProperty?.id ?? "prop_saltlake_01";
+  const propertyId = activeProperty?.id ?? "";
 
   const currentQueryKey = `${propertyId}|${period}|${customDateFrom}|${customDateTo}|${obSearch}|${obStatus}|${obDueStatus}|${obSort}|${paySearch}|${payCategory}|${payMode}|${payDateFrom}|${payDateTo}|${paySort}|${payPage}|${expSearch}|${expCategory}|${expStatus}|${expDateFrom}|${expDateTo}|${expSort}|${expPage}|${refreshToken}`;
   const isLoading = loadedQueryKey !== currentQueryKey;
 
   React.useEffect(() => {
+    if (!propertyId) return;
     let active = true;
 
     financeService

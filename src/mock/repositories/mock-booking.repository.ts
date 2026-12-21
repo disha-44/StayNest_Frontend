@@ -20,6 +20,7 @@ import {
 } from "@/mock/repositories/booking-inventory-store";
 import {
   executeWithStoreRollback,
+  generateOrgScopedRef,
   snapshotArrayStore,
   TenantIdempotencyCache,
 } from "@/mock/repositories/repository-utils";
@@ -679,7 +680,13 @@ export class MockBookingRepository implements IBookingRepository {
 
     const nowIso = new Date().toISOString();
     const bookingId = `bk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const bookingReference = `BK-2026-${String(runtimeBookings.length + 1001).padStart(4, "0")}`;
+    const bookingReference = generateOrgScopedRef({
+      existingRefs: runtimeBookings
+        .filter((b) => b.orgId === caller.orgId)
+        .map((b) => b.bookingReference),
+      prefix: "BK",
+      startAt: 1001,
+    });
     const additionalCharges = Math.max(0, input.additionalCharges ?? 0);
 
     const activityLog: BookingActivityEntryDto[] = [

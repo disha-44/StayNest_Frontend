@@ -16,6 +16,7 @@ import {
 } from "@/mock/repositories/booking-inventory-store";
 import {
   executeWithStoreRollback,
+  generateOrgScopedRef,
   listOrgScopedMasters,
   snapshotArrayStore,
   TenantIdempotencyCache,
@@ -63,36 +64,24 @@ function buildSuccess<T>(
   };
 }
 
-function generatePaymentRef(): string {
-  const nums = runtimePayments
-    .map((p) => {
-      const m = p.paymentReference.match(/PAY-\d{4}-(\d+)/);
-      return m ? Number(m[1]) : 1000;
-    })
-    .filter((n) => !Number.isNaN(n));
-  let candidate = nums.length > 0 ? Math.max(...nums) + 1 : 2003;
-  let ref = `PAY-2026-${candidate}`;
-  while (runtimePayments.some((p) => p.paymentReference === ref)) {
-    candidate += 1;
-    ref = `PAY-2026-${candidate}`;
-  }
-  return ref;
+function generatePaymentRef(orgId: string): string {
+  return generateOrgScopedRef({
+    existingRefs: runtimePayments
+      .filter((p) => p.orgId === orgId)
+      .map((p) => p.paymentReference),
+    prefix: "PAY",
+    startAt: 2003,
+  });
 }
 
-function generateExpenseRef(): string {
-  const nums = runtimeExpenses
-    .map((e) => {
-      const m = e.expenseReference.match(/EXP-\d{4}-(\d+)/);
-      return m ? Number(m[1]) : 1000;
-    })
-    .filter((n) => !Number.isNaN(n));
-  let candidate = nums.length > 0 ? Math.max(...nums) + 1 : 2004;
-  let ref = `EXP-2026-${candidate}`;
-  while (runtimeExpenses.some((e) => e.expenseReference === ref)) {
-    candidate += 1;
-    ref = `EXP-2026-${candidate}`;
-  }
-  return ref;
+function generateExpenseRef(orgId: string): string {
+  return generateOrgScopedRef({
+    existingRefs: runtimeExpenses
+      .filter((e) => e.orgId === orgId)
+      .map((e) => e.expenseReference),
+    prefix: "EXP",
+    startAt: 2004,
+  });
 }
 
 function formatMonthLabel(monthKey: string): string {
@@ -704,7 +693,7 @@ export class MockFinanceRepository implements IFinanceRepository {
     const nowIso = new Date().toISOString();
     const createdPayment: OwnerPaymentRecordDto = {
       id: `pay_${Date.now().toString(36)}_${runtimePayments.length + 1}`,
-      paymentReference: generatePaymentRef(),
+      paymentReference: generatePaymentRef(caller.orgId),
       orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,
@@ -1020,7 +1009,7 @@ export class MockFinanceRepository implements IFinanceRepository {
 
     const created: OwnerExpenseRecordDto = {
       id: `exp_${Date.now().toString(36)}_${runtimeExpenses.length + 1}`,
-      expenseReference: generateExpenseRef(),
+      expenseReference: generateExpenseRef(caller.orgId),
       orgId: caller.orgId,
       propertyId: property.id,
       propertyName: property.name,

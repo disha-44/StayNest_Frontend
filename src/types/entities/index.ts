@@ -1750,6 +1750,18 @@ export interface OwnerReportsQueryParams {
   customDateTo?: string;
 }
 
+export interface ExportOwnerReportCsvInput extends OwnerReportsQueryParams {
+  category: ReportCategoryKey;
+  bookingsSubTab?: "bookings" | "residents";
+  financeSubTab?: "payments" | "expenses";
+}
+
+export interface ReportCsvExportResultDto {
+  filename: string;
+  csvContent: string;
+  rowCount: number;
+}
+
 export interface RoomCategoryOccupancyPointDto {
   categoryName: string;
   totalRooms: number;
@@ -1781,6 +1793,8 @@ export interface ReportRoomOccupancyRowDto {
 export interface OwnerOccupancyReportDto {
   scopeLabel: string;
   snapshotNote: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
   totalRooms: number;
   publishedRooms: number;
   draftOrUnlistedRooms: number;
@@ -1844,6 +1858,10 @@ export interface ReportResidentRowDto {
 export interface OwnerBookingsResidentsReportDto {
   bookingsScopeLabel: string;
   residentsSnapshotNote: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
+  bookingsRestricted?: boolean;
+  residentsRestricted?: boolean;
   totalBookingsInPeriod: number;
   confirmedBookingsInPeriod: number;
   checkInsInPeriod: number;
@@ -1871,6 +1889,29 @@ export interface ReportPaymentModePointDto {
   count: number;
 }
 
+export interface ReportPaymentRowDto {
+  id: EntityId;
+  paymentReference: string;
+  bookingReference?: string;
+  payerName: string;
+  categoryLabel: string;
+  paymentModeLabel: string;
+  amount: number;
+  paymentDate: ISODateString;
+  recordedStatus: "RECORDED";
+}
+
+export interface ReportExpenseRowDto {
+  id: EntityId;
+  expenseReference: string;
+  categoryLabel: string;
+  description: string;
+  amount: number;
+  expenseDate: ISODateString;
+  paymentModeLabel?: string;
+  expenseStatus: OwnerExpenseStatus;
+}
+
 export interface OwnerIncomeExpenseReportDto {
   scopeLabel: string;
   depositNotice: string;
@@ -1890,8 +1931,8 @@ export interface OwnerIncomeExpenseReportDto {
   collectionsByMode: ReportPaymentModePointDto[];
   incomeByCategory: FinanceCategoryTotalDto[];
   expensesByCategory: FinanceCategoryTotalDto[];
-  paymentRows: OwnerPaymentRecordDto[];
-  expenseRows: OwnerExpenseRecordDto[];
+  paymentRows: ReportPaymentRowDto[];
+  expenseRows: ReportExpenseRowDto[];
 }
 
 export interface ReportInventoryCategoryPointDto {
@@ -1916,9 +1957,28 @@ export interface ReportInventoryReconciliationRowDto {
   unitCost?: number;
 }
 
+export interface ReportInventoryMovementRowDto {
+  id: EntityId;
+  transactionRef: string;
+  itemId: EntityId;
+  itemSku: string;
+  itemName: string;
+  unitShortLabel: string;
+  transactionType: InventoryTransactionType;
+  quantityDelta: number;
+  previousBalance: number;
+  resultingBalance: number;
+  transactionDate: ISODateString;
+  purposeLabel?: string;
+  supplierReference?: string;
+}
+
 export interface OwnerInventoryReportDto {
   stockSnapshotNote: string;
   movementsScopeLabel: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
+  hasCostAccess?: boolean;
   totalItems: number;
   activeItemsCount: number;
   lowStockCount: number;
@@ -1932,7 +1992,7 @@ export interface OwnerInventoryReportDto {
   adjustmentNetInPeriod: number;
   stockByCategory: ReportInventoryCategoryPointDto[];
   reconciliationRows: ReportInventoryReconciliationRowDto[];
-  movementRows: OwnerInventoryTransactionDto[];
+  movementRows: ReportInventoryMovementRowDto[];
 }
 
 export interface ReportServiceCategoryPointDto {
@@ -1959,6 +2019,8 @@ export interface ReportServiceRowDto {
 
 export interface OwnerServicesReportDto {
   scopeLabel: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
   totalRequestsInPeriod: number;
   newCount: number;
   assignedCount: number;
@@ -1990,8 +2052,23 @@ export interface ReportMealAttendanceTrendPointDto {
   guestMeal: number;
 }
 
+export interface ReportMealAttendanceRowDto {
+  id: EntityId;
+  attendanceReference: string;
+  attendanceDate: ISODateString;
+  slotCode: MealSlotCode;
+  slotLabel: string;
+  residentReference: string;
+  residentName: string;
+  assignedRoomNo?: string;
+  status: MealAttendanceStatus;
+  isSubscribed: boolean;
+}
+
 export interface OwnerMealsReportDto {
   scopeLabel: string;
+  isRestricted?: boolean;
+  restrictedReason?: string;
   mealsServiceEnabled: boolean;
   activePlansCount: number;
   activeSubscriptionsCount: number;
@@ -2005,7 +2082,7 @@ export interface OwnerMealsReportDto {
   guestMealCountInPeriod: number;
   attendanceBySlot: ReportMealSlotAttendancePointDto[];
   attendanceTrendByDate: ReportMealAttendanceTrendPointDto[];
-  attendanceRows: OwnerMealAttendanceDto[];
+  attendanceRows: ReportMealAttendanceRowDto[];
 }
 
 export interface OwnerReportsWorkspaceDto {
@@ -2132,10 +2209,14 @@ export interface OwnerSettingsAuditEntryDto {
 
 export interface OwnerSettingsWorkspaceDto {
   property: PropertySummaryDto;
-  propertySettings: OwnerPropertySettingsDto;
-  generalPreferences: OwnerGeneralPreferencesDto;
-  operationalSettings: OwnerOperationalSettingsDto;
-  notificationPreferences: OwnerNotificationPreferencesDto;
+  canManagePropertySettings?: boolean;
+  canManageOrgSettings?: boolean;
+  propertySettingsRestrictedReason?: string;
+  orgSettingsRestrictedReason?: string;
+  propertySettings?: OwnerPropertySettingsDto;
+  generalPreferences?: OwnerGeneralPreferencesDto;
+  operationalSettings?: OwnerOperationalSettingsDto;
+  notificationPreferences?: OwnerNotificationPreferencesDto;
   masterCategories: DynamicMasterCategorySummaryDto[];
   masters: OwnerDynamicMasterRecordDto[];
   auditHistory: OwnerSettingsAuditEntryDto[];

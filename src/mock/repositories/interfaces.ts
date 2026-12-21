@@ -77,9 +77,11 @@ import type {
   OwnerStaffMemberDto,
   OwnerStaffQueryParams,
   OnboardResidentFromBookingInput,
+  ExportOwnerReportCsvInput,
   PropertySummaryDto,
   PublicRoomCatalogItemDto,
   PublishCmsContentInput,
+  ReportCsvExportResultDto,
   RecordMealAttendanceInput,
   RecordOwnerPaymentInput,
   RecordResidentNoticeInput,
@@ -434,6 +436,9 @@ export interface IReportsRepository {
   getOwnerReportsWorkspace(
     params: OwnerReportsQueryParams,
   ): Promise<ApiResponse<OwnerReportsWorkspaceDto>>;
+  exportOwnerReportCsv(
+    input: ExportOwnerReportCsvInput,
+  ): Promise<ApiResponse<ReportCsvExportResultDto>>;
 }
 
 export interface ISettingsRepository {

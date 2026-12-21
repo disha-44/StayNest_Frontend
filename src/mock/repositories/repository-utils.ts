@@ -108,3 +108,30 @@ export function executeWithStoreRollback<T>(
     throw error;
   }
 }
+
+export function generateOrgScopedRef(params: {
+  existingRefs: string[];
+  prefix: string;
+  year?: number;
+  startAt?: number;
+  padLength?: number;
+}): string {
+  const { existingRefs, prefix, year = 2026, startAt = 1, padLength = 4 } = params;
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const regex = new RegExp(`^${escaped}-\\d{4}-(\\d+)$`);
+  const nums = existingRefs
+    .map((r) => {
+      const m = r.match(regex);
+      return m ? Number(m[1]) : 0;
+    })
+    .filter((n) => Number.isFinite(n) && n > 0);
+  let candidate = nums.length > 0 ? Math.max(...nums) + 1 : startAt;
+  if (candidate < startAt) candidate = startAt;
+  const refSet = new Set(existingRefs);
+  let ref = `${prefix}-${year}-${String(candidate).padStart(padLength, "0")}`;
+  while (refSet.has(ref)) {
+    candidate += 1;
+    ref = `${prefix}-${year}-${String(candidate).padStart(padLength, "0")}`;
+  }
+  return ref;
+}

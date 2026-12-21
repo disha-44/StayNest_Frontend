@@ -111,12 +111,13 @@ export function InventoryWorkspace() {
 
   const activeProperty =
     properties.find((p) => p.id === selectedPropertyId) ?? properties[0];
-  const propertyId = activeProperty?.id ?? "prop_saltlake_01";
+  const propertyId = activeProperty?.id ?? "";
 
   const currentQueryKey = `${propertyId}|${searchText}|${categoryFilter}|${stockStatusFilter}|${itemStatusFilter}|${sortOption}|${page}|${txItemFilter}|${txTypeFilter}|${txDateFrom}|${txDateTo}|${refreshToken}`;
   const isLoading = loadedQueryKey !== currentQueryKey;
 
   React.useEffect(() => {
+    if (!propertyId) return;
     let active = true;
 
     inventoryService

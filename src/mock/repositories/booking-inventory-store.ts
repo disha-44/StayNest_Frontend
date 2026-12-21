@@ -1,3 +1,4 @@
+import { siteSeoConfig } from "@/lib/config/seo";
 import {
   MOCK_OWNER_BOOKINGS,
   MOCK_OWNER_PUBLIC_INQUIRIES,
@@ -70,10 +71,11 @@ import type {
   OwnerSettingsAuditEntryDto,
   OwnerStaffMemberDto,
   PropertySummaryDto,
-  ResidentMealRequestDto,
+  PublicHomepageContentDto,
   ResidentMoveOutRequestDto,
   ResidentRenewalRequestDto,
   RoomCatalogItemDto,
+  StoredResidentMealRequestRecord,
 } from "@/types/entities";
 
 export const DEFAULT_DEMO_ORG_ID: EntityId = "org_sunrise_01";
@@ -249,16 +251,91 @@ export function createDefaultRuntimeActiveSessionState(): RuntimeActiveSessionSt
   };
 }
 
+export function createLoggedOutRuntimeActiveSessionState(): RuntimeActiveSessionState {
+  return {
+    accountKind: "NONE",
+    userId: null,
+    orgId: null,
+    membershipId: null,
+    residentId: null,
+    activePropertyId: null,
+    isPlatformSuperAdmin: false,
+    sessionOrigin: "LOGGED_OUT",
+  };
+}
+
 export const runtimeActiveSessionState: RuntimeActiveSessionState =
   createDefaultRuntimeActiveSessionState();
 
 export const runtimeResidentSessionState: { activeResidentId: string | null } = {
-  activeResidentId: "res_1001",
+  activeResidentId: null,
 };
 export const runtimeResidentMoveOutRequests: ResidentMoveOutRequestDto[] = [];
-export const runtimeResidentMealRequests: ResidentMealRequestDto[] = [];
+export const runtimeResidentMealRequests: StoredResidentMealRequestRecord[] = [];
 export const runtimeOnboardingRecords: OwnerOnboardingRecordDto[] = [];
 export const runtimeResidentRenewalRequests: ResidentRenewalRequestDto[] = [];
+
+export interface PersistenceDiagnosticRecord {
+  storeName: string;
+  operation: "hydrate" | "migrate" | "persist";
+  message: string;
+  timestampIso: string;
+}
+
+export interface PersistenceHealthStatus {
+  healthy: boolean;
+  lastError: PersistenceDiagnosticRecord | null;
+  warnings: string[];
+}
+
+const persistenceDiagnosticsState: {
+  lastError: PersistenceDiagnosticRecord | null;
+  warnings: string[];
+} = {
+  lastError: null,
+  warnings: [],
+};
+
+export function getPersistenceHealthStatus(): PersistenceHealthStatus {
+  return {
+    healthy:
+      persistenceDiagnosticsState.lastError === null &&
+      persistenceDiagnosticsState.warnings.length === 0,
+    lastError: persistenceDiagnosticsState.lastError
+      ? { ...persistenceDiagnosticsState.lastError }
+      : null,
+    warnings: [...persistenceDiagnosticsState.warnings],
+  };
+}
+
+export function clearPersistenceDiagnosticsForTests(): void {
+  persistenceDiagnosticsState.lastError = null;
+  persistenceDiagnosticsState.warnings = [];
+}
+
+function recordPersistenceWarning(message: string): void {
+  if (!persistenceDiagnosticsState.warnings.includes(message)) {
+    persistenceDiagnosticsState.warnings.push(message);
+  }
+}
+
+function recordPersistenceFailure(
+  storeName: string,
+  operation: "hydrate" | "migrate" | "persist",
+  error: unknown,
+): string {
+  const message =
+    error instanceof Error && error.message
+      ? error.message
+      : `Unexpected storage failure in ${storeName}.`;
+  persistenceDiagnosticsState.lastError = {
+    storeName,
+    operation,
+    message,
+    timestampIso: new Date().toISOString(),
+  };
+  return message;
+}
 
 let hasHydratedSession = false;
 
@@ -282,23 +359,52 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function safeParseArray<T>(raw: string | null): T[] | null {
-  if (!raw) return null;
+function safeParseArray<T>(
+  raw: string | null,
+  keyLabel = "array_store",
+): T[] | null {
+  if (raw === null) return null;
+  if (!raw.trim()) {
+    recordPersistenceWarning(`Ignored empty payload for ${keyLabel}.`);
+    return null;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return null;
-    return parsed.filter((item) => isPlainObject(item)) as T[];
+    if (!Array.isArray(parsed)) {
+      recordPersistenceWarning(`Malformed non-array storage payload for ${keyLabel}; using safe defaults.`);
+      return null;
+    }
+    const objects = parsed.filter((item) => isPlainObject(item)) as T[];
+    if (objects.length !== parsed.length) {
+      recordPersistenceWarning(
+        `Quarantined ${parsed.length - objects.length} non-object item(s) while hydrating ${keyLabel}.`,
+      );
+    }
+    return objects;
   } catch {
+    recordPersistenceWarning(`Malformed JSON payload in ${keyLabel}; using safe defaults.`);
     return null;
   }
 }
 
-function safeParseObject<T>(raw: string | null): T | null {
-  if (!raw) return null;
+function safeParseObject<T>(
+  raw: string | null,
+  keyLabel = "object_store",
+): T | null {
+  if (raw === null) return null;
+  if (!raw.trim()) {
+    recordPersistenceWarning(`Ignored empty object payload for ${keyLabel}.`);
+    return null;
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
-    return isPlainObject(parsed) ? (parsed as T) : null;
+    if (!isPlainObject(parsed)) {
+      recordPersistenceWarning(`Malformed non-object payload for ${keyLabel}; using safe defaults.`);
+      return null;
+    }
+    return parsed as T;
   } catch {
+    recordPersistenceWarning(`Malformed JSON payload in ${keyLabel}; using safe defaults.`);
     return null;
   }
 }
@@ -307,45 +413,130 @@ function getBrowserStorage(): StorageLike | null {
   if (typeof window === "undefined") return null;
   try {
     return window.sessionStorage;
-  } catch {
+  } catch (error) {
+    recordPersistenceFailure("browserStorage", "hydrate", error);
     return null;
   }
 }
 
-function resolveOrgIdFromMaps(
-  candidateOrgId: unknown,
-  candidatePropertyId: unknown,
-  validOrgIds: Set<string>,
-  propertyOrgMap: Map<string, string>,
-): EntityId {
-  if (typeof candidateOrgId === "string" && validOrgIds.has(candidateOrgId)) {
-    return candidateOrgId;
-  }
-  if (
-    typeof candidatePropertyId === "string" &&
-    propertyOrgMap.has(candidatePropertyId)
-  ) {
-    return propertyOrgMap.get(candidatePropertyId)!;
-  }
-  return DEFAULT_DEMO_ORG_ID;
-}
-
-function normalizeOrgScopedArray<
+function filterAndValidateV2OrgScopedArray<
   T extends { orgId?: unknown; propertyId?: unknown },
 >(
   items: T[],
+  storeLabel: string,
   validOrgIds: Set<string>,
   propertyOrgMap: Map<string, string>,
 ): Array<T & { orgId: EntityId }> {
-  return items.map((item) => ({
-    ...item,
-    orgId: resolveOrgIdFromMaps(
-      item.orgId,
-      item.propertyId,
-      validOrgIds,
-      propertyOrgMap,
-    ),
-  }));
+  const validItems: Array<T & { orgId: EntityId }> = [];
+  for (const item of items) {
+    if (typeof item.orgId !== "string" || !validOrgIds.has(item.orgId)) {
+      recordPersistenceWarning(
+        `Quarantined ${storeLabel} record missing valid orgId during hydration.`,
+      );
+      continue;
+    }
+    if (typeof item.propertyId === "string" && item.propertyId.trim().length > 0) {
+      const mappedOrg = propertyOrgMap.get(item.propertyId);
+      if (!mappedOrg || mappedOrg !== item.orgId) {
+        recordPersistenceWarning(
+          `Quarantined ${storeLabel} record for property "${item.propertyId}" due to org mismatch.`,
+        );
+        continue;
+      }
+    }
+    validItems.push(item as T & { orgId: EntityId });
+  }
+  return validItems;
+}
+
+function isAuthenticLegacyOrgLevelRecord(
+  item: Record<string, unknown>,
+  kind?: "MASTER" | "SETTINGS_AUDIT" | "CMS_AUDIT",
+): boolean {
+  if (kind === "MASTER") {
+    return typeof item.group === "string" && item.group.trim().length > 0 &&
+      typeof item.code === "string" && item.code.trim().length > 0;
+  }
+  if (kind === "SETTINGS_AUDIT") {
+    return (
+      item.scope === "ORGANIZATION" ||
+      item.scope === "PREFERENCES" ||
+      item.scope === "MASTERS"
+    );
+  }
+  if (kind === "CMS_AUDIT") {
+    return item.scope === "HOMEPAGE";
+  }
+  return false;
+}
+
+function normalizeLegacyV1OrgScopedArray<
+  T extends { orgId?: unknown; propertyId?: unknown },
+>(
+  items: T[],
+  storeLabel: string,
+  validOrgIds: Set<string>,
+  propertyOrgMap: Map<string, string>,
+  options?: {
+    allowOrgLevelWithoutPropertyId?: boolean;
+    orgLevelKind?: "MASTER" | "SETTINGS_AUDIT" | "CMS_AUDIT";
+  },
+): Array<T & { orgId: EntityId }> {
+  const migrated: Array<T & { orgId: EntityId }> = [];
+  for (const item of items) {
+    const hasExplicitOrg = typeof item.orgId === "string" && item.orgId.trim().length > 0;
+    const hasProperty = typeof item.propertyId === "string" && item.propertyId.trim().length > 0;
+
+    let resolvedOrgId: EntityId | null = null;
+    if (hasExplicitOrg) {
+      if (!validOrgIds.has(item.orgId as string)) {
+        recordPersistenceWarning(
+          `Dropped legacy ${storeLabel} record with unknown orgId "${String(item.orgId)}".`,
+        );
+        continue;
+      }
+      resolvedOrgId = item.orgId as EntityId;
+    } else if (hasProperty) {
+      const propOrg = propertyOrgMap.get(item.propertyId as string);
+      if (!propOrg) {
+        recordPersistenceWarning(
+          `Dropped legacy ${storeLabel} record with unmapped propertyId "${String(item.propertyId)}".`,
+        );
+        continue;
+      }
+      resolvedOrgId = propOrg;
+    } else if (
+      options?.allowOrgLevelWithoutPropertyId &&
+      isAuthenticLegacyOrgLevelRecord(
+        item as Record<string, unknown>,
+        options.orgLevelKind,
+      )
+    ) {
+      // Explicit rule for authentic pre-multi-org organization-level entities (masters & org-scoped audits)
+      resolvedOrgId = DEFAULT_DEMO_ORG_ID;
+    } else {
+      recordPersistenceWarning(
+        `Quarantined ambiguous legacy ${storeLabel} record missing both orgId and propertyId.`,
+      );
+      continue;
+    }
+
+    if (hasProperty) {
+      const propOrg = propertyOrgMap.get(item.propertyId as string);
+      if (!propOrg || propOrg !== resolvedOrgId) {
+        recordPersistenceWarning(
+          `Dropped legacy ${storeLabel} record due to propertyId/orgId mismatch.`,
+        );
+        continue;
+      }
+    }
+
+    migrated.push({
+      ...item,
+      orgId: resolvedOrgId,
+    });
+  }
+  return migrated;
 }
 
 function mergeAdditionalSeedItemsByKey<T>(
@@ -371,62 +562,195 @@ function buildOrgAndPropertyLookup(): {
   propertyOrgMap: Map<string, string>;
 } {
   const validOrgIds = new Set(runtimeOrganizations.map((o) => o.id));
-  if (!validOrgIds.has(DEFAULT_DEMO_ORG_ID)) {
-    validOrgIds.add(DEFAULT_DEMO_ORG_ID);
-  }
   const propertyOrgMap = new Map<string, string>();
   for (const prop of MOCK_PROPERTIES) {
     propertyOrgMap.set(prop.id, prop.orgId);
   }
   for (const prop of runtimeProperties) {
-    if (prop.orgId) {
+    if (prop.orgId && validOrgIds.has(prop.orgId)) {
       propertyOrgMap.set(prop.id, prop.orgId);
     }
   }
   return { validOrgIds, propertyOrgMap };
 }
 
+function buildNeutralGeneralPreferences(
+  orgId: EntityId,
+): OwnerGeneralPreferencesDto {
+  return {
+    orgId,
+    defaultReportPeriod: "THIS_MONTH",
+    dateFormat: "DD MMM YYYY",
+    currencyDisplay: "INR_SYMBOL",
+    defaultTablePageSize: 10,
+    compactTables: false,
+    showDemoBadges: true,
+    updatedAtIso: new Date().toISOString(),
+    updatedBy: "System Default",
+    isDemoMock: true,
+  };
+}
+
+function buildNeutralNotificationPreferences(
+  orgId: EntityId,
+): OwnerNotificationPreferencesDto {
+  return {
+    orgId,
+    bookingAlerts: false,
+    paymentAlerts: false,
+    serviceRequestAlerts: false,
+    lowStockAlerts: false,
+    mealAlerts: false,
+    deliveryModeLabel:
+      "Demo session preference only — email, SMS, and WhatsApp gateways are not connected in Phase 03.",
+    updatedAtIso: new Date().toISOString(),
+    updatedBy: "System Default",
+    isDemoMock: true,
+  };
+}
+
+function buildNeutralCmsHomepage(orgId: EntityId): CmsHomepageContentRecordDto {
+  const orgName =
+    runtimeOrganizations.find((o) => o.id === orgId)?.name ??
+    "Managed PG Residence";
+  const heroTitle = `${orgName} Residences`;
+  const neutralPublicContent: PublicHomepageContentDto = {
+    hero: {
+      eyebrow: "MANAGED PG & CO-LIVING",
+      headline: heroTitle,
+      subheadline:
+        "Configure your organization's public accommodation showcase draft before publishing.",
+      primaryCtaLabel: "Explore Properties",
+      primaryCtaHref: "/properties",
+      secondaryCtaLabel: "Contact Residence Desk",
+      secondaryCtaHref: "/contact",
+      heroImage: {
+        src: "/images/properties/hero-suite.png",
+        alt: `${orgName} furnished room preview`,
+        width: 1200,
+        height: 900,
+      },
+    },
+    benefits: {
+      eyebrow: "RESIDENCE EXPERIENCE",
+      heading: "Managed living built for everyday clarity",
+      subheading: "Customize highlights and resident facilities in Website & CMS.",
+      items: [],
+    },
+    howItWorks: {
+      eyebrow: "3-STEP DISCOVERY",
+      heading: "How booking inquiries work",
+      subheading: "Browse listings, inspect room categories, and submit your stay inquiry.",
+      steps: [],
+    },
+    cta: {
+      eyebrow: "GET STARTED",
+      headline: "Ready to explore rooms?",
+      description: "Browse published residence details or reach out for availability.",
+      primaryCtaLabel: "Explore Properties",
+      primaryCtaHref: "/properties",
+      secondaryCtaLabel: "Contact Team",
+      secondaryCtaHref: "/contact",
+    },
+    demoContact: {
+      label: "Demo Contact Placeholder (Edit before publishing)",
+      email: "desk@example.test",
+      phone: "+91 00000 00000 (Demo)",
+      address: "Configured per property",
+    },
+  };
+
+  return {
+    orgId,
+    publicationStatus: "DRAFT",
+    hasUnpublishedDraftChanges: true,
+    draft: structuredClone(neutralPublicContent),
+    published: structuredClone(neutralPublicContent),
+    seoDraft: {
+      metaTitle: `${orgName} | ${siteSeoConfig.siteName}`,
+      metaDescription: `Explore accommodations managed by ${orgName} on StayNest.`,
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    seoPublished: {
+      metaTitle: `${orgName} | ${siteSeoConfig.siteName}`,
+      metaDescription: `Explore accommodations managed by ${orgName} on StayNest.`,
+      ogImageSrc: siteSeoConfig.defaultOgImage,
+    },
+    lastSavedAtIso: new Date().toISOString(),
+    updatedBy: "System Default",
+  };
+}
+
 function hydrateV2FromStorage(storage: StorageLike): void {
   const rawOrgs = safeParseArray<OrganizationDto>(
     storage.getItem(STORAGE_KEYS.organizations),
+    STORAGE_KEYS.organizations,
   );
   if (rawOrgs) {
+    const validRawOrgs = rawOrgs.filter((o) => {
+      const ok = typeof o.id === "string" && o.id.trim().length > 0;
+      if (!ok) {
+        recordPersistenceWarning("Quarantined organization record missing id.");
+      }
+      return ok;
+    });
     replaceArrayContents(
       runtimeOrganizations,
       mergeAdditionalSeedItemsByKey(
-        rawOrgs,
+        validRawOrgs,
         MOCK_ORGANIZATIONS,
         (o) => o.id,
       ),
     );
   }
 
+  const validOrgIds = new Set(runtimeOrganizations.map((o) => o.id));
+
   const rawMemberships = safeParseArray<OrgMembershipDto>(
     storage.getItem(STORAGE_KEYS.orgMemberships),
+    STORAGE_KEYS.orgMemberships,
   );
   if (rawMemberships) {
+    const validMemberships = rawMemberships.filter((m) => {
+      const ok =
+        typeof m.membershipId === "string" &&
+        typeof m.orgId === "string" &&
+        validOrgIds.has(m.orgId);
+      if (!ok) {
+        recordPersistenceWarning("Quarantined membership record with invalid orgId.");
+      }
+      return ok;
+    });
     replaceArrayContents(
       runtimeOrgMemberships,
       mergeAdditionalSeedItemsByKey(
-        rawMemberships,
+        validMemberships,
         MOCK_ORG_MEMBERSHIPS,
         (m) => m.membershipId,
       ),
     );
   }
 
-  const validOrgIds = new Set(runtimeOrganizations.map((o) => o.id));
   const rawProps = safeParseArray<PropertySummaryDto>(
     storage.getItem(STORAGE_KEYS.properties),
+    STORAGE_KEYS.properties,
   );
   if (rawProps) {
-    const normalizedProps = rawProps.map((prop) => ({
-      ...prop,
-      orgId: validOrgIds.has(prop.orgId) ? prop.orgId : DEFAULT_DEMO_ORG_ID,
-    }));
+    const validProps = rawProps.filter((prop) => {
+      const ok =
+        typeof prop.id === "string" &&
+        typeof prop.orgId === "string" &&
+        validOrgIds.has(prop.orgId);
+      if (!ok) {
+        recordPersistenceWarning(
+          `Quarantined property "${String(prop.id ?? "unknown")}" with missing or unknown orgId.`,
+        );
+      }
+      return ok;
+    });
     replaceArrayContents(
       runtimeProperties,
-      mergeAdditionalSeedItemsByKey(normalizedProps, MOCK_PROPERTIES, (p) => p.id),
+      mergeAdditionalSeedItemsByKey(validProps, MOCK_PROPERTIES, (p) => p.id),
     );
   }
 
@@ -478,12 +802,14 @@ function hydrateV2FromStorage(storage: StorageLike): void {
   for (const entry of arrayHydrations) {
     const parsed = safeParseArray<Record<string, unknown>>(
       storage.getItem(entry.key),
+      entry.key,
     );
     if (parsed) {
       replaceArrayContents(
         entry.target,
-        normalizeOrgScopedArray(
+        filterAndValidateV2OrgScopedArray(
           parsed as Array<{ orgId?: unknown; propertyId?: unknown }>,
+          entry.key,
           validOrgIds,
           propertyOrgMap,
         ) as typeof entry.target,
@@ -495,61 +821,132 @@ function hydrateV2FromStorage(storage: StorageLike): void {
 
   const rawGenPrefsByOrg = safeParseObject<
     Record<string, OwnerGeneralPreferencesDto>
-  >(storage.getItem(STORAGE_KEYS.generalPreferencesByOrg));
+  >(
+    storage.getItem(STORAGE_KEYS.generalPreferencesByOrg),
+    STORAGE_KEYS.generalPreferencesByOrg,
+  );
   if (rawGenPrefsByOrg) {
     for (const [orgKey, prefs] of Object.entries(rawGenPrefsByOrg)) {
-      if (isPlainObject(prefs)) {
-        runtimeGeneralPreferencesByOrg[orgKey] = {
-          ...getGeneralPreferencesForOrg(orgKey),
-          ...prefs,
-          orgId: typeof prefs.orgId === "string" && prefs.orgId ? prefs.orgId : orgKey,
-        };
+      if (!validOrgIds.has(orgKey) || !isPlainObject(prefs)) {
+        recordPersistenceWarning(`Quarantined general preferences for invalid org "${orgKey}".`);
+        continue;
       }
+      if (prefs.orgId && prefs.orgId !== orgKey) {
+        recordPersistenceWarning(`Quarantined general preferences due to orgId mismatch (${orgKey}).`);
+        continue;
+      }
+      runtimeGeneralPreferencesByOrg[orgKey] = {
+        ...getGeneralPreferencesForOrg(orgKey),
+        ...prefs,
+        orgId: orgKey,
+      };
     }
   }
 
   const rawNotifByOrg = safeParseObject<
     Record<string, OwnerNotificationPreferencesDto>
-  >(storage.getItem(STORAGE_KEYS.notificationPreferencesByOrg));
+  >(
+    storage.getItem(STORAGE_KEYS.notificationPreferencesByOrg),
+    STORAGE_KEYS.notificationPreferencesByOrg,
+  );
   if (rawNotifByOrg) {
     for (const [orgKey, prefs] of Object.entries(rawNotifByOrg)) {
-      if (isPlainObject(prefs)) {
-        runtimeNotificationPreferencesByOrg[orgKey] = {
-          ...getNotificationPreferencesForOrg(orgKey),
-          ...prefs,
-          orgId: typeof prefs.orgId === "string" && prefs.orgId ? prefs.orgId : orgKey,
-        };
+      if (!validOrgIds.has(orgKey) || !isPlainObject(prefs)) {
+        recordPersistenceWarning(`Quarantined notification preferences for invalid org "${orgKey}".`);
+        continue;
       }
+      if (prefs.orgId && prefs.orgId !== orgKey) {
+        recordPersistenceWarning(`Quarantined notification preferences due to orgId mismatch (${orgKey}).`);
+        continue;
+      }
+      runtimeNotificationPreferencesByOrg[orgKey] = {
+        ...getNotificationPreferencesForOrg(orgKey),
+        ...prefs,
+        orgId: orgKey,
+      };
     }
   }
 
   const rawCmsHomeByOrg = safeParseObject<
     Record<string, CmsHomepageContentRecordDto>
-  >(storage.getItem(STORAGE_KEYS.cmsHomepageByOrg));
+  >(
+    storage.getItem(STORAGE_KEYS.cmsHomepageByOrg),
+    STORAGE_KEYS.cmsHomepageByOrg,
+  );
   if (rawCmsHomeByOrg) {
     for (const [orgKey, rec] of Object.entries(rawCmsHomeByOrg)) {
-      if (isPlainObject(rec) && rec.draft && rec.published) {
-        runtimeCmsHomepageByOrg[orgKey] = {
-          ...rec,
-          orgId: typeof rec.orgId === "string" && rec.orgId ? rec.orgId : orgKey,
-        };
+      if (!validOrgIds.has(orgKey) || !isPlainObject(rec) || !rec.draft || !rec.published) {
+        recordPersistenceWarning(`Quarantined CMS homepage record for invalid org "${orgKey}".`);
+        continue;
       }
+      if (rec.orgId && rec.orgId !== orgKey) {
+        recordPersistenceWarning(`Quarantined CMS homepage due to orgId mismatch (${orgKey}).`);
+        continue;
+      }
+      runtimeCmsHomepageByOrg[orgKey] = {
+        ...rec,
+        orgId: orgKey,
+      };
     }
   }
 
+  const rawActiveSessionString = storage.getItem(STORAGE_KEYS.activeSession);
   const rawActiveSession = safeParseObject<Partial<RuntimeActiveSessionState>>(
-    storage.getItem(STORAGE_KEYS.activeSession),
+    rawActiveSessionString,
+    STORAGE_KEYS.activeSession,
   );
-  if (rawActiveSession && typeof rawActiveSession.accountKind === "string") {
+  if (rawActiveSessionString !== null) {
     const allowedKinds: ActiveDemoAccountKind[] = [
       "ORG_MEMBER",
       "RESIDENT",
       "PLATFORM_ADMIN",
       "NONE",
     ];
-    if (allowedKinds.includes(rawActiveSession.accountKind as ActiveDemoAccountKind)) {
-      runtimeActiveSessionState.accountKind =
-        rawActiveSession.accountKind as ActiveDemoAccountKind;
+    const kind = rawActiveSession?.accountKind;
+    const isValidShape =
+      Boolean(rawActiveSession) &&
+      typeof kind === "string" &&
+      allowedKinds.includes(kind as ActiveDemoAccountKind);
+
+    let shapeConsistent = isValidShape;
+    if (shapeConsistent && rawActiveSession) {
+      if (kind === "ORG_MEMBER") {
+        shapeConsistent =
+          typeof rawActiveSession.userId === "string" &&
+          typeof rawActiveSession.orgId === "string" &&
+          validOrgIds.has(rawActiveSession.orgId) &&
+          typeof rawActiveSession.membershipId === "string" &&
+          !rawActiveSession.residentId &&
+          !rawActiveSession.isPlatformSuperAdmin;
+      } else if (kind === "RESIDENT") {
+        shapeConsistent =
+          typeof rawActiveSession.userId === "string" &&
+          typeof rawActiveSession.orgId === "string" &&
+          validOrgIds.has(rawActiveSession.orgId) &&
+          typeof rawActiveSession.residentId === "string" &&
+          !rawActiveSession.membershipId &&
+          !rawActiveSession.isPlatformSuperAdmin;
+      } else if (kind === "PLATFORM_ADMIN") {
+        shapeConsistent =
+          typeof rawActiveSession.userId === "string" &&
+          Boolean(rawActiveSession.isPlatformSuperAdmin) &&
+          !rawActiveSession.membershipId &&
+          !rawActiveSession.residentId;
+      }
+    }
+
+    if (!shapeConsistent || !rawActiveSession) {
+      // Fail closed on corrupted or tampered persisted session state (never inherit DEFAULT_DEMO_ORG_ID)
+      recordPersistenceWarning(
+        "Persisted session payload failed validation; reset session to logged-out state.",
+      );
+      Object.assign(
+        runtimeActiveSessionState,
+        createLoggedOutRuntimeActiveSessionState(),
+      );
+      runtimeResidentSessionState.activeResidentId = null;
+    } else {
+      runtimeActiveSessionState.accountKind = kind as ActiveDemoAccountKind;
       runtimeActiveSessionState.userId =
         typeof rawActiveSession.userId === "string" ? rawActiveSession.userId : null;
       runtimeActiveSessionState.orgId =
@@ -574,13 +971,24 @@ function hydrateV2FromStorage(storage: StorageLike): void {
         rawActiveSession.sessionOrigin === "LOGGED_OUT"
           ? rawActiveSession.sessionOrigin
           : "DEFAULT_DEMO";
+      runtimeResidentSessionState.activeResidentId =
+        kind === "RESIDENT" ? runtimeActiveSessionState.residentId : null;
     }
-  }
-
-  const rawActiveResId = storage.getItem(STORAGE_KEYS.activeResidentId);
-  if (rawActiveResId !== null) {
-    runtimeResidentSessionState.activeResidentId =
-      rawActiveResId === "__NULL__" ? null : rawActiveResId;
+  } else {
+    const rawActiveResId = storage.getItem(STORAGE_KEYS.activeResidentId);
+    if (rawActiveResId !== null) {
+      const cleanId = rawActiveResId === "__NULL__" ? null : rawActiveResId;
+      if (cleanId && runtimeResidents.some((r) => r.id === cleanId)) {
+        runtimeResidentSessionState.activeResidentId = cleanId;
+      } else {
+        runtimeResidentSessionState.activeResidentId = null;
+      }
+    } else {
+      runtimeResidentSessionState.activeResidentId =
+        runtimeActiveSessionState.accountKind === "RESIDENT"
+          ? runtimeActiveSessionState.residentId
+          : null;
+    }
   }
 }
 
@@ -595,21 +1003,30 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyProps = safeParseArray<Partial<PropertySummaryDto>>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.properties),
+    LEGACY_V1_STORAGE_KEYS.properties,
   );
   if (legacyProps) {
-    const normalized = legacyProps
-      .filter((p) => typeof p.id === "string" && p.id.length > 0)
-      .map((prop) => {
-        const seedMatch = MOCK_PROPERTIES.find((m) => m.id === prop.id);
-        return {
-          ...(seedMatch ?? {}),
-          ...prop,
-          orgId:
-            typeof prop.orgId === "string" && validOrgIds.has(prop.orgId)
-              ? prop.orgId
-              : seedMatch?.orgId ?? DEFAULT_DEMO_ORG_ID,
-        } as PropertySummaryDto;
-      });
+    const normalized: PropertySummaryDto[] = [];
+    for (const prop of legacyProps) {
+      if (typeof prop.id !== "string" || prop.id.length === 0) continue;
+      const seedMatch = MOCK_PROPERTIES.find((m) => m.id === prop.id);
+      let resolvedOrgId: EntityId | null = null;
+      if (typeof prop.orgId === "string" && validOrgIds.has(prop.orgId)) {
+        resolvedOrgId = prop.orgId;
+      } else if (!prop.orgId && seedMatch) {
+        resolvedOrgId = seedMatch.orgId;
+      } else {
+        recordPersistenceWarning(
+          `Quarantined legacy v1 property "${prop.id}" with missing or invalid orgId.`,
+        );
+        continue;
+      }
+      normalized.push({
+        ...(seedMatch ?? {}),
+        ...prop,
+        orgId: resolvedOrgId,
+      } as PropertySummaryDto);
+    }
     replaceArrayContents(
       runtimeProperties,
       mergeAdditionalSeedItemsByKey(normalized, MOCK_PROPERTIES, (p) => p.id),
@@ -620,10 +1037,12 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyRooms = safeParseArray<RoomCatalogItemDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.rooms),
+    LEGACY_V1_STORAGE_KEYS.rooms,
   );
   if (legacyRooms) {
-    const migratedRooms = normalizeOrgScopedArray(
+    const migratedRooms = normalizeLegacyV1OrgScopedArray(
       legacyRooms,
+      LEGACY_V1_STORAGE_KEYS.rooms,
       validOrgIds,
       propertyOrgMap,
     );
@@ -640,10 +1059,12 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyStaff = safeParseArray<OwnerStaffMemberDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.staff),
+    LEGACY_V1_STORAGE_KEYS.staff,
   );
   if (legacyStaff) {
-    const migratedStaff = normalizeOrgScopedArray(
+    const migratedStaff = normalizeLegacyV1OrgScopedArray(
       legacyStaff,
+      LEGACY_V1_STORAGE_KEYS.staff,
       validOrgIds,
       propertyOrgMap,
     );
@@ -660,12 +1081,15 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyMasters = safeParseArray<DynamicMasterOptionDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.masters),
+    LEGACY_V1_STORAGE_KEYS.masters,
   );
   if (legacyMasters) {
-    const migratedMasters = normalizeOrgScopedArray(
+    const migratedMasters = normalizeLegacyV1OrgScopedArray(
       legacyMasters,
+      LEGACY_V1_STORAGE_KEYS.masters,
       validOrgIds,
       propertyOrgMap,
+      { allowOrgLevelWithoutPropertyId: true, orgLevelKind: "MASTER" },
     );
     replaceArrayContents(
       runtimeMasters,
@@ -680,10 +1104,12 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyPropSettings = safeParseArray<OwnerPropertySettingsDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.propertySettings),
+    LEGACY_V1_STORAGE_KEYS.propertySettings,
   );
   if (legacyPropSettings) {
-    const migratedPropSettings = normalizeOrgScopedArray(
+    const migratedPropSettings = normalizeLegacyV1OrgScopedArray(
       legacyPropSettings,
+      LEGACY_V1_STORAGE_KEYS.propertySettings,
       validOrgIds,
       propertyOrgMap,
     );
@@ -700,10 +1126,12 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyOpSettings = safeParseArray<OwnerOperationalSettingsDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.operationalSettings),
+    LEGACY_V1_STORAGE_KEYS.operationalSettings,
   );
   if (legacyOpSettings) {
-    const migratedOpSettings = normalizeOrgScopedArray(
+    const migratedOpSettings = normalizeLegacyV1OrgScopedArray(
       legacyOpSettings,
+      LEGACY_V1_STORAGE_KEYS.operationalSettings,
       validOrgIds,
       propertyOrgMap,
     );
@@ -720,10 +1148,12 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
 
   const legacyMealConfigs = safeParseArray<OwnerPropertyMealConfigDto>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.mealConfigs),
+    LEGACY_V1_STORAGE_KEYS.mealConfigs,
   );
   if (legacyMealConfigs) {
-    const migratedMealConfigs = normalizeOrgScopedArray(
+    const migratedMealConfigs = normalizeLegacyV1OrgScopedArray(
       legacyMealConfigs,
+      LEGACY_V1_STORAGE_KEYS.mealConfigs,
       validOrgIds,
       propertyOrgMap,
     );
@@ -741,6 +1171,8 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
   const simpleArrayMappings: Array<{
     legacyKey: string;
     target: Array<{ orgId: EntityId; propertyId?: EntityId }>;
+    allowOrgLevelWithoutPropertyId?: boolean;
+    orgLevelKind?: "MASTER" | "SETTINGS_AUDIT" | "CMS_AUDIT";
   }> = [
     { legacyKey: LEGACY_V1_STORAGE_KEYS.bookings, target: runtimeBookings },
     {
@@ -778,12 +1210,19 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
     {
       legacyKey: LEGACY_V1_STORAGE_KEYS.settingsAudit,
       target: runtimeSettingsAuditLog,
+      allowOrgLevelWithoutPropertyId: true,
+      orgLevelKind: "SETTINGS_AUDIT",
     },
     {
       legacyKey: LEGACY_V1_STORAGE_KEYS.cmsProperties,
       target: runtimeCmsProperties,
     },
-    { legacyKey: LEGACY_V1_STORAGE_KEYS.cmsAudit, target: runtimeCmsAuditLog },
+    {
+      legacyKey: LEGACY_V1_STORAGE_KEYS.cmsAudit,
+      target: runtimeCmsAuditLog,
+      allowOrgLevelWithoutPropertyId: true,
+      orgLevelKind: "CMS_AUDIT",
+    },
     {
       legacyKey: LEGACY_V1_STORAGE_KEYS.residentMoveOutRequests,
       target: runtimeResidentMoveOutRequests,
@@ -805,188 +1244,170 @@ function migrateLegacyV1ToV2(storage: StorageLike): void {
   for (const mapping of simpleArrayMappings) {
     const parsed = safeParseArray<Record<string, unknown>>(
       storage.getItem(mapping.legacyKey),
+      mapping.legacyKey,
     );
     if (parsed) {
       replaceArrayContents(
         mapping.target,
-        normalizeOrgScopedArray(
+        normalizeLegacyV1OrgScopedArray(
           parsed as Array<{ orgId?: unknown; propertyId?: unknown }>,
+          mapping.legacyKey,
           validOrgIds,
           propertyOrgMap,
+          {
+            allowOrgLevelWithoutPropertyId: mapping.allowOrgLevelWithoutPropertyId,
+            orgLevelKind: mapping.orgLevelKind,
+          },
         ) as typeof mapping.target,
       );
     }
   }
 
-  // Migrate singleton General Preferences -> org-keyed record
+  // Migrate singleton General Preferences -> org-keyed record (v1 was strictly single-tenant Sunrise)
   const legacyGenPrefs = safeParseObject<Partial<OwnerGeneralPreferencesDto>>(
     storage.getItem(LEGACY_V1_STORAGE_KEYS.generalPreferences),
+    LEGACY_V1_STORAGE_KEYS.generalPreferences,
   );
   if (legacyGenPrefs) {
     const orgId =
-      typeof legacyGenPrefs.orgId === "string" && validOrgIds.has(legacyGenPrefs.orgId)
-        ? legacyGenPrefs.orgId
+      typeof legacyGenPrefs.orgId === "string"
+        ? validOrgIds.has(legacyGenPrefs.orgId)
+          ? legacyGenPrefs.orgId
+          : null
         : DEFAULT_DEMO_ORG_ID;
-    runtimeGeneralPreferencesByOrg[orgId] = {
-      ...getGeneralPreferencesForOrg(orgId),
-      ...legacyGenPrefs,
-      orgId,
-    };
+    if (orgId) {
+      runtimeGeneralPreferencesByOrg[orgId] = {
+        ...getGeneralPreferencesForOrg(orgId),
+        ...legacyGenPrefs,
+        orgId,
+      };
+    } else {
+      recordPersistenceWarning("Dropped legacy v1 general preferences with unknown orgId.");
+    }
   }
 
   // Migrate singleton Notification Preferences -> org-keyed record
   const legacyNotifPrefs =
     safeParseObject<Partial<OwnerNotificationPreferencesDto>>(
       storage.getItem(LEGACY_V1_STORAGE_KEYS.notificationPreferences),
+      LEGACY_V1_STORAGE_KEYS.notificationPreferences,
     );
   if (legacyNotifPrefs) {
     const orgId =
-      typeof legacyNotifPrefs.orgId === "string" &&
-      validOrgIds.has(legacyNotifPrefs.orgId)
-        ? legacyNotifPrefs.orgId
+      typeof legacyNotifPrefs.orgId === "string"
+        ? validOrgIds.has(legacyNotifPrefs.orgId)
+          ? legacyNotifPrefs.orgId
+          : null
         : DEFAULT_DEMO_ORG_ID;
-    runtimeNotificationPreferencesByOrg[orgId] = {
-      ...getNotificationPreferencesForOrg(orgId),
-      ...legacyNotifPrefs,
-      orgId,
-    };
+    if (orgId) {
+      runtimeNotificationPreferencesByOrg[orgId] = {
+        ...getNotificationPreferencesForOrg(orgId),
+        ...legacyNotifPrefs,
+        orgId,
+      };
+    } else {
+      recordPersistenceWarning("Dropped legacy v1 notification preferences with unknown orgId.");
+    }
   }
 
   // Migrate singleton CMS Homepage -> org-keyed record
   const legacyCmsHomepage =
     safeParseObject<Partial<CmsHomepageContentRecordDto>>(
       storage.getItem(LEGACY_V1_STORAGE_KEYS.cmsHomepage),
+      LEGACY_V1_STORAGE_KEYS.cmsHomepage,
     );
   if (legacyCmsHomepage && legacyCmsHomepage.draft && legacyCmsHomepage.published) {
     const orgId =
-      typeof legacyCmsHomepage.orgId === "string" &&
-      validOrgIds.has(legacyCmsHomepage.orgId)
-        ? legacyCmsHomepage.orgId
+      typeof legacyCmsHomepage.orgId === "string"
+        ? validOrgIds.has(legacyCmsHomepage.orgId)
+          ? legacyCmsHomepage.orgId
+          : null
         : DEFAULT_DEMO_ORG_ID;
-    runtimeCmsHomepageByOrg[orgId] = {
-      ...getCmsHomepageForOrg(orgId),
-      ...legacyCmsHomepage,
-      orgId,
-    } as CmsHomepageContentRecordDto;
+    if (orgId) {
+      runtimeCmsHomepageByOrg[orgId] = {
+        ...getCmsHomepageForOrg(orgId),
+        ...legacyCmsHomepage,
+        orgId,
+      } as CmsHomepageContentRecordDto;
+    } else {
+      recordPersistenceWarning("Dropped legacy v1 CMS homepage with unknown orgId.");
+    }
   }
 
   const legacyActiveResId = storage.getItem(
     LEGACY_V1_STORAGE_KEYS.activeResidentId,
   );
   if (legacyActiveResId !== null) {
+    const cleanId = legacyActiveResId === "__NULL__" ? null : legacyActiveResId;
     runtimeResidentSessionState.activeResidentId =
-      legacyActiveResId === "__NULL__" ? null : legacyActiveResId;
+      cleanId && runtimeResidents.some((r) => r.id === cleanId) ? cleanId : null;
   }
 }
 
 function writeAllV2Snapshot(storage: StorageLike): void {
-  try {
-    storage.setItem(
-      STORAGE_KEYS.organizations,
-      JSON.stringify(runtimeOrganizations),
-    );
-    storage.setItem(
-      STORAGE_KEYS.orgMemberships,
-      JSON.stringify(runtimeOrgMemberships),
-    );
-    storage.setItem(STORAGE_KEYS.rooms, JSON.stringify(runtimeRooms));
-    storage.setItem(STORAGE_KEYS.bookings, JSON.stringify(runtimeBookings));
-    storage.setItem(
-      STORAGE_KEYS.inquiries,
-      JSON.stringify(runtimePublicInquiries),
-    );
-    storage.setItem(STORAGE_KEYS.residents, JSON.stringify(runtimeResidents));
-    storage.setItem(STORAGE_KEYS.staff, JSON.stringify(runtimeStaff));
-    storage.setItem(
-      STORAGE_KEYS.inventoryItems,
-      JSON.stringify(runtimeInventoryItems),
-    );
-    storage.setItem(
-      STORAGE_KEYS.inventoryTransactions,
-      JSON.stringify(runtimeInventoryTransactions),
-    );
-    storage.setItem(STORAGE_KEYS.payments, JSON.stringify(runtimePayments));
-    storage.setItem(STORAGE_KEYS.expenses, JSON.stringify(runtimeExpenses));
-    storage.setItem(
-      STORAGE_KEYS.serviceRequests,
-      JSON.stringify(runtimeServiceRequests),
-    );
-    storage.setItem(
-      STORAGE_KEYS.mealConfigs,
-      JSON.stringify(runtimePropertyMealConfigs),
-    );
-    storage.setItem(
-      STORAGE_KEYS.mealSchedules,
-      JSON.stringify(runtimeMealSchedules),
-    );
-    storage.setItem(STORAGE_KEYS.mealPlans, JSON.stringify(runtimeMealPlans));
-    storage.setItem(
-      STORAGE_KEYS.mealSubscriptions,
-      JSON.stringify(runtimeMealSubscriptions),
-    );
-    storage.setItem(
-      STORAGE_KEYS.mealAttendance,
-      JSON.stringify(runtimeMealAttendance),
-    );
-    storage.setItem(STORAGE_KEYS.properties, JSON.stringify(runtimeProperties));
-    storage.setItem(STORAGE_KEYS.masters, JSON.stringify(runtimeMasters));
-    storage.setItem(
-      STORAGE_KEYS.propertySettings,
-      JSON.stringify(runtimePropertySettings),
-    );
-    storage.setItem(
-      STORAGE_KEYS.generalPreferencesByOrg,
-      JSON.stringify(runtimeGeneralPreferencesByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.operationalSettings,
-      JSON.stringify(runtimeOperationalSettings),
-    );
-    storage.setItem(
-      STORAGE_KEYS.notificationPreferencesByOrg,
-      JSON.stringify(runtimeNotificationPreferencesByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.settingsAudit,
-      JSON.stringify(runtimeSettingsAuditLog),
-    );
-    storage.setItem(
-      STORAGE_KEYS.cmsHomepageByOrg,
-      JSON.stringify(runtimeCmsHomepageByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.cmsProperties,
-      JSON.stringify(runtimeCmsProperties),
-    );
-    storage.setItem(STORAGE_KEYS.cmsAudit, JSON.stringify(runtimeCmsAuditLog));
-    storage.setItem(
-      STORAGE_KEYS.activeSession,
-      JSON.stringify(runtimeActiveSessionState),
-    );
-    storage.setItem(
-      STORAGE_KEYS.activeResidentId,
-      runtimeResidentSessionState.activeResidentId ?? "__NULL__",
-    );
-    storage.setItem(
-      STORAGE_KEYS.residentMoveOutRequests,
-      JSON.stringify(runtimeResidentMoveOutRequests),
-    );
-    storage.setItem(
-      STORAGE_KEYS.residentMealRequests,
-      JSON.stringify(runtimeResidentMealRequests),
-    );
-    storage.setItem(
-      STORAGE_KEYS.onboardingRecords,
-      JSON.stringify(runtimeOnboardingRecords),
-    );
-    storage.setItem(
-      STORAGE_KEYS.residentRenewalRequests,
-      JSON.stringify(runtimeResidentRenewalRequests),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage quota or serialization issues in restricted environments
-  }
+  persistStoreKeys(
+    "writeAllV2Snapshot",
+    [
+      [STORAGE_KEYS.organizations, () => runtimeOrganizations],
+      [STORAGE_KEYS.orgMemberships, () => runtimeOrgMemberships],
+      [STORAGE_KEYS.rooms, () => runtimeRooms],
+      [STORAGE_KEYS.bookings, () => runtimeBookings],
+      [STORAGE_KEYS.inquiries, () => runtimePublicInquiries],
+      [STORAGE_KEYS.residents, () => runtimeResidents],
+      [STORAGE_KEYS.staff, () => runtimeStaff],
+      [STORAGE_KEYS.inventoryItems, () => runtimeInventoryItems],
+      [
+        STORAGE_KEYS.inventoryTransactions,
+        () => runtimeInventoryTransactions,
+      ],
+      [STORAGE_KEYS.payments, () => runtimePayments],
+      [STORAGE_KEYS.expenses, () => runtimeExpenses],
+      [STORAGE_KEYS.serviceRequests, () => runtimeServiceRequests],
+      [STORAGE_KEYS.mealConfigs, () => runtimePropertyMealConfigs],
+      [STORAGE_KEYS.mealSchedules, () => runtimeMealSchedules],
+      [STORAGE_KEYS.mealPlans, () => runtimeMealPlans],
+      [STORAGE_KEYS.mealSubscriptions, () => runtimeMealSubscriptions],
+      [STORAGE_KEYS.mealAttendance, () => runtimeMealAttendance],
+      [STORAGE_KEYS.properties, () => runtimeProperties],
+      [STORAGE_KEYS.masters, () => runtimeMasters],
+      [STORAGE_KEYS.propertySettings, () => runtimePropertySettings],
+      [
+        STORAGE_KEYS.generalPreferencesByOrg,
+        () => runtimeGeneralPreferencesByOrg,
+      ],
+      [
+        STORAGE_KEYS.operationalSettings,
+        () => runtimeOperationalSettings,
+      ],
+      [
+        STORAGE_KEYS.notificationPreferencesByOrg,
+        () => runtimeNotificationPreferencesByOrg,
+      ],
+      [STORAGE_KEYS.settingsAudit, () => runtimeSettingsAuditLog],
+      [STORAGE_KEYS.cmsHomepageByOrg, () => runtimeCmsHomepageByOrg],
+      [STORAGE_KEYS.cmsProperties, () => runtimeCmsProperties],
+      [STORAGE_KEYS.cmsAudit, () => runtimeCmsAuditLog],
+      [STORAGE_KEYS.activeSession, () => runtimeActiveSessionState],
+      [
+        STORAGE_KEYS.activeResidentId,
+        runtimeResidentSessionState.activeResidentId ?? "__NULL__",
+      ],
+      [
+        STORAGE_KEYS.residentMoveOutRequests,
+        () => runtimeResidentMoveOutRequests,
+      ],
+      [
+        STORAGE_KEYS.residentMealRequests,
+        () => runtimeResidentMealRequests,
+      ],
+      [STORAGE_KEYS.onboardingRecords, () => runtimeOnboardingRecords],
+      [
+        STORAGE_KEYS.residentRenewalRequests,
+        () => runtimeResidentRenewalRequests,
+      ],
+    ],
+    storage,
+  );
 }
 
 export function migrateOrHydrateStorage(storage: StorageLike): void {
@@ -994,6 +1415,23 @@ export function migrateOrHydrateStorage(storage: StorageLike): void {
     const version = storage.getItem(STORAGE_KEYS.schemaVersion);
     if (version === STORAGE_SCHEMA_VERSION) {
       hydrateV2FromStorage(storage);
+      return;
+    }
+
+    if (version !== null && version.trim().length > 0) {
+      // Unsupported or corrupted storage schema version: fail closed and preserve in-memory seed baseline
+      recordPersistenceFailure(
+        "migrateOrHydrateStorage",
+        "migrate",
+        new Error(
+          `Unsupported storage schema version "${version}". Expected schema version "${STORAGE_SCHEMA_VERSION}".`,
+        ),
+      );
+      Object.assign(
+        runtimeActiveSessionState,
+        createLoggedOutRuntimeActiveSessionState(),
+      );
+      runtimeResidentSessionState.activeResidentId = null;
       return;
     }
 
@@ -1006,8 +1444,8 @@ export function migrateOrHydrateStorage(storage: StorageLike): void {
     // Fresh v2 storage (or v2 keys already written without schemaVersion tag)
     hydrateV2FromStorage(storage);
     storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage quota or serialization issues in restricted environments
+  } catch (error) {
+    recordPersistenceFailure("migrateOrHydrateStorage", "hydrate", error);
   }
 }
 
@@ -1043,6 +1481,7 @@ function assertPersistenceHealthy(storeName: string): void {
 export function resetRuntimeStoreFromSeedForTests(): void {
   persistenceFailureHookForTests = null;
   hasHydratedSession = false;
+  clearPersistenceDiagnosticsForTests();
   replaceArrayContents(runtimeOrganizations, structuredClone(MOCK_ORGANIZATIONS));
   replaceArrayContents(runtimeOrgMemberships, structuredClone(MOCK_ORG_MEMBERSHIPS));
   replaceArrayContents(runtimeRooms, structuredClone(MOCK_ROOMS));
@@ -1119,7 +1558,7 @@ export function resetRuntimeStoreFromSeedForTests(): void {
     runtimeActiveSessionState,
     createDefaultRuntimeActiveSessionState(),
   );
-  runtimeResidentSessionState.activeResidentId = "res_1001";
+  runtimeResidentSessionState.activeResidentId = null;
   replaceArrayContents(runtimeResidentMoveOutRequests, []);
   replaceArrayContents(runtimeResidentMealRequests, []);
   replaceArrayContents(runtimeOnboardingRecords, []);
@@ -1127,33 +1566,57 @@ export function resetRuntimeStoreFromSeedForTests(): void {
 }
 
 export function getGeneralPreferencesForOrg(
-  orgId: EntityId = DEFAULT_DEMO_ORG_ID,
+  orgId: EntityId,
+): OwnerGeneralPreferencesDto {
+  const existing =
+    runtimeGeneralPreferencesByOrg[orgId] ??
+    MOCK_GENERAL_PREFERENCES_BY_ORG[orgId];
+  if (existing) {
+    return structuredClone({ ...existing, orgId });
+  }
+  return buildNeutralGeneralPreferences(orgId);
+}
+
+export function ensureGeneralPreferencesForOrg(
+  orgId: EntityId,
 ): OwnerGeneralPreferencesDto {
   if (runtimeGeneralPreferencesByOrg[orgId]) {
     return runtimeGeneralPreferencesByOrg[orgId];
   }
-  const fallback = structuredClone(
+  const initial = structuredClone(
     MOCK_GENERAL_PREFERENCES_BY_ORG[orgId] ??
-      MOCK_GENERAL_PREFERENCES_BY_ORG[DEFAULT_DEMO_ORG_ID],
+      buildNeutralGeneralPreferences(orgId),
   );
-  fallback.orgId = orgId;
-  runtimeGeneralPreferencesByOrg[orgId] = fallback;
-  return fallback;
+  initial.orgId = orgId;
+  runtimeGeneralPreferencesByOrg[orgId] = initial;
+  return initial;
 }
 
 export function getNotificationPreferencesForOrg(
-  orgId: EntityId = DEFAULT_DEMO_ORG_ID,
+  orgId: EntityId,
+): OwnerNotificationPreferencesDto {
+  const existing =
+    runtimeNotificationPreferencesByOrg[orgId] ??
+    MOCK_NOTIFICATION_PREFERENCES_BY_ORG[orgId];
+  if (existing) {
+    return structuredClone({ ...existing, orgId });
+  }
+  return buildNeutralNotificationPreferences(orgId);
+}
+
+export function ensureNotificationPreferencesForOrg(
+  orgId: EntityId,
 ): OwnerNotificationPreferencesDto {
   if (runtimeNotificationPreferencesByOrg[orgId]) {
     return runtimeNotificationPreferencesByOrg[orgId];
   }
-  const fallback = structuredClone(
+  const initial = structuredClone(
     MOCK_NOTIFICATION_PREFERENCES_BY_ORG[orgId] ??
-      MOCK_NOTIFICATION_PREFERENCES_BY_ORG[DEFAULT_DEMO_ORG_ID],
+      buildNeutralNotificationPreferences(orgId),
   );
-  fallback.orgId = orgId;
-  runtimeNotificationPreferencesByOrg[orgId] = fallback;
-  return fallback;
+  initial.orgId = orgId;
+  runtimeNotificationPreferencesByOrg[orgId] = initial;
+  return initial;
 }
 
 export function normalizeLegacyServiceRequestMetadata(
@@ -1180,328 +1643,309 @@ export function normalizeLegacyServiceRequestMetadata(
 }
 
 export function getCmsHomepageForOrg(
-  orgId: EntityId = DEFAULT_DEMO_ORG_ID,
+  orgId: EntityId,
+): CmsHomepageContentRecordDto {
+  const existing =
+    runtimeCmsHomepageByOrg[orgId] ?? MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[orgId];
+  if (existing) {
+    return structuredClone({ ...existing, orgId });
+  }
+  return buildNeutralCmsHomepage(orgId);
+}
+
+export function ensureCmsHomepageForOrg(
+  orgId: EntityId,
 ): CmsHomepageContentRecordDto {
   if (runtimeCmsHomepageByOrg[orgId]) {
     return runtimeCmsHomepageByOrg[orgId];
   }
   const seeded = MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[orgId];
-  if (seeded) {
-    const copy = structuredClone(seeded);
-    copy.orgId = orgId;
-    runtimeCmsHomepageByOrg[orgId] = copy;
-    return copy;
+  const initial = seeded ? structuredClone(seeded) : buildNeutralCmsHomepage(orgId);
+  initial.orgId = orgId;
+  runtimeCmsHomepageByOrg[orgId] = initial;
+  return initial;
+}
+
+type PersistEntrySpec = [string, string | (() => unknown)];
+
+function persistStoreKeys(
+  storeName: string,
+  entries: PersistEntrySpec[],
+  storageOverride?: StorageLike,
+): void {
+  let serializedEntries: Array<[string, string]>;
+  try {
+    assertPersistenceHealthy(storeName);
+    serializedEntries = [
+      ...entries.map(([key, spec]): [string, string] => [
+        key,
+        typeof spec === "function" ? JSON.stringify(spec()) : spec,
+      ]),
+      [STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION],
+    ];
+  } catch (error) {
+    recordPersistenceFailure(storeName, "persist", error);
+    throw error;
   }
-  // Neutral unpublished draft baseline for any non-seeded organization (never inherit Sunrise published content)
-  const template = structuredClone(
-    MOCK_CMS_HOMEPAGE_RECORDS_BY_ORG[DEFAULT_DEMO_ORG_ID],
+
+  const storage = storageOverride ?? getBrowserStorage();
+  if (!storage) return;
+
+  const previousValues = new Map<string, string | null>();
+  for (const [key] of serializedEntries) {
+    previousValues.set(key, storage.getItem(key));
+  }
+
+  const writtenKeys: string[] = [];
+  try {
+    for (const [key, value] of serializedEntries) {
+      storage.setItem(key, value);
+      writtenKeys.push(key);
+    }
+  } catch (error) {
+    const primaryMessage = recordPersistenceFailure(storeName, "persist", error);
+    const failedRestoreKeys: string[] = [];
+    for (let i = writtenKeys.length - 1; i >= 0; i--) {
+      const key = writtenKeys[i]!;
+      const prev = previousValues.get(key) ?? null;
+      try {
+        if (prev !== null) {
+          storage.setItem(key, prev);
+        } else if (
+          "removeItem" in storage &&
+          typeof (storage as { removeItem?: (k: string) => void }).removeItem ===
+            "function"
+        ) {
+          (storage as { removeItem: (k: string) => void }).removeItem(key);
+        }
+      } catch (restoreErr) {
+        const restoreMessage =
+          restoreErr instanceof Error && restoreErr.message
+            ? restoreErr.message
+            : "Unknown restoration error";
+        recordPersistenceWarning(
+          `Rollback restoration failed for key "${key}" after write failure in ${storeName}: ${restoreMessage}`,
+        );
+        failedRestoreKeys.push(key);
+      }
+    }
+    const suffix =
+      failedRestoreKeys.length > 0
+        ? ` (incomplete storage rollback on key(s): ${failedRestoreKeys.join(", ")})`
+        : "";
+    throw new Error(`Persistence failure in ${storeName}: ${primaryMessage}${suffix}`);
+  }
+}
+
+export function persistRuntimeOrganizations(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeOrganizations",
+    [
+      [STORAGE_KEYS.organizations, () => runtimeOrganizations],
+      [STORAGE_KEYS.orgMemberships, () => runtimeOrgMemberships],
+    ],
+    storageOverride,
   );
-  const orgName =
-    runtimeOrganizations.find((o) => o.id === orgId)?.name ?? "Managed PG Residence";
-  template.orgId = orgId;
-  template.publicationStatus = "DRAFT";
-  template.hasUnpublishedDraftChanges = true;
-  template.draft.hero.headline = `${orgName} Residences`;
-  template.published.hero.headline = `${orgName} Residences`;
-  template.seoDraft.metaTitle = `${orgName} | StayNest`;
-  template.seoPublished.metaTitle = `${orgName} | StayNest`;
-  delete template.lastPublishedAtIso;
-  runtimeCmsHomepageByOrg[orgId] = template;
-  return template;
 }
 
-export function persistRuntimeOrganizations(): void {
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.organizations,
-      JSON.stringify(runtimeOrganizations),
-    );
-    storage.setItem(
-      STORAGE_KEYS.orgMemberships,
-      JSON.stringify(runtimeOrgMemberships),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeRooms(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeRooms",
+    [[STORAGE_KEYS.rooms, () => runtimeRooms]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeRooms(): void {
-  assertPersistenceHealthy("persistRuntimeRooms");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.rooms, JSON.stringify(runtimeRooms));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeBookings(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeBookings",
+    [[STORAGE_KEYS.bookings, () => runtimeBookings]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeBookings(): void {
-  assertPersistenceHealthy("persistRuntimeBookings");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.bookings, JSON.stringify(runtimeBookings));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeInquiries(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeInquiries",
+    [[STORAGE_KEYS.inquiries, () => runtimePublicInquiries]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeInquiries(): void {
-  assertPersistenceHealthy("persistRuntimeInquiries");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.inquiries,
-      JSON.stringify(runtimePublicInquiries),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeResidents(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeResidents",
+    [[STORAGE_KEYS.residents, () => runtimeResidents]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeResidents(): void {
-  assertPersistenceHealthy("persistRuntimeResidents");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.residents, JSON.stringify(runtimeResidents));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeStaff(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeStaff",
+    [[STORAGE_KEYS.staff, () => runtimeStaff]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeStaff(): void {
-  assertPersistenceHealthy("persistRuntimeStaff");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.staff, JSON.stringify(runtimeStaff));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeInventory(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeInventory",
+    [
+      [STORAGE_KEYS.inventoryItems, () => runtimeInventoryItems],
+      [
+        STORAGE_KEYS.inventoryTransactions,
+        () => runtimeInventoryTransactions,
+      ],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeInventory(): void {
-  assertPersistenceHealthy("persistRuntimeInventory");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.inventoryItems,
-      JSON.stringify(runtimeInventoryItems),
-    );
-    storage.setItem(
-      STORAGE_KEYS.inventoryTransactions,
-      JSON.stringify(runtimeInventoryTransactions),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeFinance(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeFinance",
+    [
+      [STORAGE_KEYS.payments, () => runtimePayments],
+      [STORAGE_KEYS.expenses, () => runtimeExpenses],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeFinance(): void {
-  assertPersistenceHealthy("persistRuntimeFinance");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.payments, JSON.stringify(runtimePayments));
-    storage.setItem(STORAGE_KEYS.expenses, JSON.stringify(runtimeExpenses));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeServiceRequests(
+  storageOverride?: StorageLike,
+): void {
+  persistStoreKeys(
+    "persistRuntimeServiceRequests",
+    [[STORAGE_KEYS.serviceRequests, () => runtimeServiceRequests]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeServiceRequests(): void {
-  assertPersistenceHealthy("persistRuntimeServiceRequests");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.serviceRequests,
-      JSON.stringify(runtimeServiceRequests),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeMeals(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeMeals",
+    [
+      [STORAGE_KEYS.mealConfigs, () => runtimePropertyMealConfigs],
+      [STORAGE_KEYS.mealSchedules, () => runtimeMealSchedules],
+      [STORAGE_KEYS.mealPlans, () => runtimeMealPlans],
+      [STORAGE_KEYS.mealSubscriptions, () => runtimeMealSubscriptions],
+      [STORAGE_KEYS.mealAttendance, () => runtimeMealAttendance],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeMeals(): void {
-  assertPersistenceHealthy("persistRuntimeMeals");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.mealConfigs,
-      JSON.stringify(runtimePropertyMealConfigs),
-    );
-    storage.setItem(
-      STORAGE_KEYS.mealSchedules,
-      JSON.stringify(runtimeMealSchedules),
-    );
-    storage.setItem(STORAGE_KEYS.mealPlans, JSON.stringify(runtimeMealPlans));
-    storage.setItem(
-      STORAGE_KEYS.mealSubscriptions,
-      JSON.stringify(runtimeMealSubscriptions),
-    );
-    storage.setItem(
-      STORAGE_KEYS.mealAttendance,
-      JSON.stringify(runtimeMealAttendance),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeSettings(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeSettings",
+    [
+      [STORAGE_KEYS.properties, () => runtimeProperties],
+      [STORAGE_KEYS.masters, () => runtimeMasters],
+      [STORAGE_KEYS.propertySettings, () => runtimePropertySettings],
+      [
+        STORAGE_KEYS.generalPreferencesByOrg,
+        () => runtimeGeneralPreferencesByOrg,
+      ],
+      [
+        STORAGE_KEYS.operationalSettings,
+        () => runtimeOperationalSettings,
+      ],
+      [
+        STORAGE_KEYS.notificationPreferencesByOrg,
+        () => runtimeNotificationPreferencesByOrg,
+      ],
+      [STORAGE_KEYS.settingsAudit, () => runtimeSettingsAuditLog],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeSettings(): void {
-  assertPersistenceHealthy("persistRuntimeSettings");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(STORAGE_KEYS.properties, JSON.stringify(runtimeProperties));
-    storage.setItem(STORAGE_KEYS.masters, JSON.stringify(runtimeMasters));
-    storage.setItem(
-      STORAGE_KEYS.propertySettings,
-      JSON.stringify(runtimePropertySettings),
-    );
-    storage.setItem(
-      STORAGE_KEYS.generalPreferencesByOrg,
-      JSON.stringify(runtimeGeneralPreferencesByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.operationalSettings,
-      JSON.stringify(runtimeOperationalSettings),
-    );
-    storage.setItem(
-      STORAGE_KEYS.notificationPreferencesByOrg,
-      JSON.stringify(runtimeNotificationPreferencesByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.settingsAudit,
-      JSON.stringify(runtimeSettingsAuditLog),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
-}
-
-export function persistRuntimeCms(): void {
-  assertPersistenceHealthy("persistRuntimeCms");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.cmsHomepageByOrg,
-      JSON.stringify(runtimeCmsHomepageByOrg),
-    );
-    storage.setItem(
-      STORAGE_KEYS.cmsProperties,
-      JSON.stringify(runtimeCmsProperties),
-    );
-    storage.setItem(STORAGE_KEYS.cmsAudit, JSON.stringify(runtimeCmsAuditLog));
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeCms(storageOverride?: StorageLike): void {
+  persistStoreKeys(
+    "persistRuntimeCms",
+    [
+      [STORAGE_KEYS.cmsHomepageByOrg, () => runtimeCmsHomepageByOrg],
+      [STORAGE_KEYS.cmsProperties, () => runtimeCmsProperties],
+      [STORAGE_KEYS.cmsAudit, () => runtimeCmsAuditLog],
+    ],
+    storageOverride,
+  );
 }
 
 export function persistRuntimeActiveSession(storageOverride?: StorageLike): void {
-  const storage = storageOverride ?? getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.activeSession,
-      JSON.stringify(runtimeActiveSessionState),
-    );
-    storage.setItem(
-      STORAGE_KEYS.activeResidentId,
-      runtimeResidentSessionState.activeResidentId ?? "__NULL__",
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+  persistStoreKeys(
+    "persistRuntimeActiveSession",
+    [
+      [STORAGE_KEYS.activeSession, () => runtimeActiveSessionState],
+      [
+        STORAGE_KEYS.activeResidentId,
+        runtimeResidentSessionState.activeResidentId ?? "__NULL__",
+      ],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeResidentSession(storageOverride?: StorageLike): void {
-  const storage = storageOverride ?? getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.activeSession,
-      JSON.stringify(runtimeActiveSessionState),
-    );
-    storage.setItem(
-      STORAGE_KEYS.activeResidentId,
-      runtimeResidentSessionState.activeResidentId ?? "__NULL__",
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeResidentSession(
+  storageOverride?: StorageLike,
+): void {
+  persistStoreKeys(
+    "persistRuntimeResidentSession",
+    [
+      [STORAGE_KEYS.activeSession, () => runtimeActiveSessionState],
+      [
+        STORAGE_KEYS.activeResidentId,
+        runtimeResidentSessionState.activeResidentId ?? "__NULL__",
+      ],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeResidentRequests(): void {
-  assertPersistenceHealthy("persistRuntimeResidentRequests");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.residentMoveOutRequests,
-      JSON.stringify(runtimeResidentMoveOutRequests),
-    );
-    storage.setItem(
-      STORAGE_KEYS.residentMealRequests,
-      JSON.stringify(runtimeResidentMealRequests),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeResidentRequests(
+  storageOverride?: StorageLike,
+): void {
+  persistStoreKeys(
+    "persistRuntimeResidentRequests",
+    [
+      [
+        STORAGE_KEYS.residentMoveOutRequests,
+        () => runtimeResidentMoveOutRequests,
+      ],
+      [
+        STORAGE_KEYS.residentMealRequests,
+        () => runtimeResidentMealRequests,
+      ],
+    ],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeOnboardingRecords(): void {
-  assertPersistenceHealthy("persistRuntimeOnboardingRecords");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.onboardingRecords,
-      JSON.stringify(runtimeOnboardingRecords),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeOnboardingRecords(
+  storageOverride?: StorageLike,
+): void {
+  persistStoreKeys(
+    "persistRuntimeOnboardingRecords",
+    [[STORAGE_KEYS.onboardingRecords, () => runtimeOnboardingRecords]],
+    storageOverride,
+  );
 }
 
-export function persistRuntimeRenewalRequests(): void {
-  assertPersistenceHealthy("persistRuntimeRenewalRequests");
-  const storage = getBrowserStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(
-      STORAGE_KEYS.residentRenewalRequests,
-      JSON.stringify(runtimeResidentRenewalRequests),
-    );
-    storage.setItem(STORAGE_KEYS.schemaVersion, STORAGE_SCHEMA_VERSION);
-  } catch {
-    // Ignore storage issues
-  }
+export function persistRuntimeRenewalRequests(
+  storageOverride?: StorageLike,
+): void {
+  persistStoreKeys(
+    "persistRuntimeRenewalRequests",
+    [
+      [
+        STORAGE_KEYS.residentRenewalRequests,
+        () => runtimeResidentRenewalRequests,
+      ],
+    ],
+    storageOverride,
+  );
 }
 
 export function getPropertyRoomCategoryOptions(

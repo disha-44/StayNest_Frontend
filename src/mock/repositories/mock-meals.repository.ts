@@ -54,10 +54,10 @@ import type {
   OwnerResidentMealRequestViewDto,
   PropertySummaryDto,
   RecordMealAttendanceInput,
-  ResidentMealRequestDto,
   ReviewOwnerMealRequestInput,
   SaveMealScheduleEntryInput,
   SaveOwnerMealPlanInput,
+  StoredResidentMealRequestRecord,
   TransitionMealSubscriptionInput,
   UpdatePropertyMealConfigInput,
 } from "@/types/entities";
@@ -1606,7 +1606,7 @@ export class MockMealsRepository implements IMealsRepository {
 
     const { caller, property } = auth;
     const toViewDto = (
-      req: ResidentMealRequestDto,
+      req: StoredResidentMealRequestRecord,
     ): OwnerResidentMealRequestViewDto => {
       const residentSubs = runtimeMealSubscriptions
         .filter(

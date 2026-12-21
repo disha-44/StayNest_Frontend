@@ -262,9 +262,6 @@ export function ResidentMealsView() {
                     {formatDateLabel(sub.startDate)}
                     {sub.endDate ? ` · End: ${formatDateLabel(sub.endDate)}` : ""}
                   </p>
-                  {sub.notes && (
-                    <p className="mt-2 text-xs text-muted-foreground">Preference: {sub.notes}</p>
-                  )}
                 </div>
 
                 {!pendingRequest && data.canSubmitOperationalRequests && (
@@ -429,7 +426,6 @@ export function ResidentMealsView() {
                     </p>
                     <p className="text-xs text-muted-foreground">
                       <span className="font-mono">{att.attendanceReference}</span>
-                      {att.notes ? ` · ${att.notes}` : ""}
                     </p>
                   </div>
                   <StatusBadge status={att.status} />

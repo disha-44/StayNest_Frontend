@@ -4,6 +4,8 @@ import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { MOCK_FEATURED_PROPERTIES } from "@/mock/data/public/featured-properties";
 import { MOCK_DYNAMIC_MASTER_CATEGORIES, MOCK_MASTERS } from "@/mock/data/seed";
 import {
+  ensureGeneralPreferencesForOrg,
+  ensureNotificationPreferencesForOrg,
   getGeneralPreferencesForOrg,
   getNotificationPreferencesForOrg,
   hydrateRuntimeStore,
@@ -36,6 +38,7 @@ import {
 } from "@/mock/repositories/repository-utils";
 import {
   assertSameOrg,
+  hasCallerPermission,
   OWNER_ADMIN_PORTAL_ROLES,
   requireOwnerOrStaffAccess,
   type VerifiedCallerContext,
@@ -231,6 +234,26 @@ function computeMasterReferences(
   };
 }
 
+function checkTamperedOrgId<T>(
+  caller: VerifiedCallerContext,
+  input: unknown,
+): ApiResponse<T> | null {
+  if (input && typeof input === "object" && "orgId" in input) {
+    const suppliedOrgId = (input as { orgId?: unknown }).orgId;
+    if (suppliedOrgId !== undefined && suppliedOrgId !== caller.orgId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            "Access denied: tampered organization identifier is not permitted.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+  }
+  return null;
+}
+
 export class MockSettingsRepository implements ISettingsRepository {
   async getOwnerSettingsWorkspace(
     propertyId: string,
@@ -238,7 +261,6 @@ export class MockSettingsRepository implements ISettingsRepository {
     hydrateRuntimeStore();
     const auth = requireOwnerOrStaffAccess({
       propertyId,
-      requiredPermission: "property.manage",
       allowedRoles: [...OWNER_ADMIN_PORTAL_ROLES],
     });
     if (!auth.ok) {
@@ -252,6 +274,25 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller, property } = auth.data;
+    const canManagePropertySettings = hasCallerPermission(
+      caller,
+      "property.manage",
+    );
+    const canManageOrgSettings =
+      (caller.role === "ORG_OWNER" || caller.role === "ORG_ADMIN") &&
+      hasCallerPermission(caller, "org.manage");
+
+    if (!canManagePropertySettings && !canManageOrgSettings) {
+      return {
+        success: false,
+        error: createApiErrorDetail(403, {
+          message:
+            'Insufficient permission: Settings access requires "property.manage" or organization "org.manage".',
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
     if (!property) {
       return {
         success: false,
@@ -262,65 +303,86 @@ export class MockSettingsRepository implements ISettingsRepository {
       };
     }
 
-    const propertySettings = runtimePropertySettings.find(
-      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
-    );
-    const opSettings = runtimeOperationalSettings.find(
-      (s) => s.propertyId === property.id && s.orgId === caller.orgId,
-    );
-    if (!propertySettings || !opSettings) {
-      return {
-        success: false,
-        error: createApiErrorDetail(404, {
-          message: "Selected property settings could not be found.",
-        }),
-        requestId: generateRequestId("ERR"),
-      };
-    }
-
-    const liveMealCfg = runtimePropertyMealConfigs.find(
-      (c) => c.propertyId === property.id && c.orgId === caller.orgId,
-    );
-    if (liveMealCfg) {
-      opSettings.mealsServiceEnabled = liveMealCfg.mealsServiceEnabled;
-      opSettings.mealPolicyNote = liveMealCfg.mealPolicyNote;
-    }
-
-    const masters: OwnerDynamicMasterRecordDto[] = [...runtimeMasters]
-      .filter((item) => item.orgId === caller.orgId)
-      .sort((a, b) =>
-        a.group === b.group
-          ? a.sortOrder - b.sortOrder
-          : a.group.localeCompare(b.group),
-      )
-      .map((item) => {
-        const ref = computeMasterReferences(item, caller.orgId);
+    let propertySettings: OwnerPropertySettingsDto | undefined;
+    let opSettings: OwnerOperationalSettingsDto | undefined;
+    if (canManagePropertySettings) {
+      const foundProp = runtimePropertySettings.find(
+        (s) => s.propertyId === property.id && s.orgId === caller.orgId,
+      );
+      const foundOp = runtimeOperationalSettings.find(
+        (s) => s.propertyId === property.id && s.orgId === caller.orgId,
+      );
+      if (!foundProp || !foundOp) {
         return {
-          ...cloneData(item),
-          referenceCount: ref.count,
-          referenceSummary: ref.summary,
-          isSeedDefault: SEED_MASTER_IDS.has(item.id),
+          success: false,
+          error: createApiErrorDetail(404, {
+            message: "Selected property settings could not be found.",
+          }),
+          requestId: generateRequestId("ERR"),
         };
-      });
+      }
+      propertySettings = cloneData(foundProp);
+      opSettings = cloneData(foundOp);
+      const liveMealCfg = runtimePropertyMealConfigs.find(
+        (c) => c.propertyId === property.id && c.orgId === caller.orgId,
+      );
+      if (liveMealCfg) {
+        opSettings.mealsServiceEnabled = liveMealCfg.mealsServiceEnabled;
+        opSettings.mealPolicyNote = liveMealCfg.mealPolicyNote;
+      }
+    }
 
-    const masterCategories = [...MOCK_DYNAMIC_MASTER_CATEGORIES]
-      .sort((a, b) => a.sortOrder - b.sortOrder)
-      .map((cat) => cloneData(cat));
+    const masters: OwnerDynamicMasterRecordDto[] = canManageOrgSettings
+      ? [...runtimeMasters]
+          .filter((item) => item.orgId === caller.orgId)
+          .sort((a, b) =>
+            a.group === b.group
+              ? a.sortOrder - b.sortOrder
+              : a.group.localeCompare(b.group),
+          )
+          .map((item) => {
+            const ref = computeMasterReferences(item, caller.orgId);
+            return {
+              ...cloneData(item),
+              referenceCount: ref.count,
+              referenceSummary: ref.summary,
+              isSeedDefault: SEED_MASTER_IDS.has(item.id),
+            };
+          })
+      : [];
 
-    const scopedAudit = runtimeSettingsAuditLog.filter(
-      (a) =>
-        a.orgId === caller.orgId &&
-        (a.scope !== "PROPERTY" || a.propertyId === property.id),
-    );
+    const masterCategories = canManageOrgSettings
+      ? [...MOCK_DYNAMIC_MASTER_CATEGORIES]
+          .sort((a, b) => a.sortOrder - b.sortOrder)
+          .map((cat) => cloneData(cat))
+      : [];
 
-    const generalPreferences = getGeneralPreferencesForOrg(caller.orgId);
-    const notificationPreferences = getNotificationPreferencesForOrg(
-      caller.orgId,
-    );
+    const scopedAudit = runtimeSettingsAuditLog.filter((a) => {
+      if (a.orgId !== caller.orgId) return false;
+      if (a.scope === "PROPERTY") {
+        return canManagePropertySettings && a.propertyId === property.id;
+      }
+      return canManageOrgSettings;
+    });
+
+    const generalPreferences = canManageOrgSettings
+      ? getGeneralPreferencesForOrg(caller.orgId)
+      : undefined;
+    const notificationPreferences = canManageOrgSettings
+      ? getNotificationPreferencesForOrg(caller.orgId)
+      : undefined;
 
     return buildSuccess(
       {
         property,
+        canManagePropertySettings,
+        canManageOrgSettings,
+        propertySettingsRestrictedReason: canManagePropertySettings
+          ? undefined
+          : 'Property profile and operational settings require "property.manage" permission.',
+        orgSettingsRestrictedReason: canManageOrgSettings
+          ? undefined
+          : 'Organization-wide preferences, notifications, and Dynamic Masters require Owner/Org Admin authority with "org.manage" permission.',
         propertySettings,
         generalPreferences,
         operationalSettings: opSettings,
@@ -353,6 +415,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller, property } = auth.data;
+    const tampered = checkTamperedOrgId<OwnerPropertySettingsDto>(caller, input);
+    if (tampered) return tampered;
     if (!property) {
       return {
         success: false,
@@ -546,6 +610,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller } = auth.data;
+    const tampered = checkTamperedOrgId<OwnerGeneralPreferencesDto>(caller, input);
+    if (tampered) return tampered;
     const cached = generalMutationsCache.get(
       caller,
       "saveGeneralPreferences",
@@ -572,7 +638,7 @@ export class MockSettingsRepository implements ISettingsRepository {
 
     try {
       const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
-        const generalPrefs = getGeneralPreferencesForOrg(caller.orgId);
+        const generalPrefs = ensureGeneralPreferencesForOrg(caller.orgId);
         const prevSummary = `${generalPrefs.dateFormat} / ${generalPrefs.currencyDisplay} / ${generalPrefs.defaultReportPeriod}`;
         const nowIso = new Date().toISOString();
 
@@ -639,6 +705,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller, property } = auth.data;
+    const tampered = checkTamperedOrgId<OwnerOperationalSettingsDto>(caller, input);
+    if (tampered) return tampered;
     if (!property) {
       return {
         success: false,
@@ -795,6 +863,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller } = auth.data;
+    const tampered = checkTamperedOrgId<OwnerNotificationPreferencesDto>(caller, input);
+    if (tampered) return tampered;
     const cached = notifMutationsCache.get(
       caller,
       "saveNotificationPreferences",
@@ -822,7 +892,7 @@ export class MockSettingsRepository implements ISettingsRepository {
     try {
       const saved = executeWithStoreRollback(captureSettingsSnapshots(), () => {
         const nowIso = new Date().toISOString();
-        const notifPrefs = getNotificationPreferencesForOrg(caller.orgId);
+        const notifPrefs = ensureNotificationPreferencesForOrg(caller.orgId);
         notifPrefs.orgId = caller.orgId;
         notifPrefs.bookingAlerts = input.bookingAlerts;
         notifPrefs.paymentAlerts = input.paymentAlerts;
@@ -892,6 +962,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller } = auth.data;
+    const tampered = checkTamperedOrgId<DynamicMasterOptionDto>(caller, input);
+    if (tampered) return tampered;
     const cached = masterMutationsCache.get(
       caller,
       "saveDynamicMasterOption",
@@ -1087,6 +1159,8 @@ export class MockSettingsRepository implements ISettingsRepository {
     }
 
     const { caller } = auth.data;
+    const tampered = checkTamperedOrgId<{ deletedId: string }>(caller, input);
+    if (tampered) return tampered;
     const idx = runtimeMasters.findIndex((m) => m.id === input.masterId);
     if (idx === -1) {
       return {

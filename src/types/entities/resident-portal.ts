@@ -2,11 +2,12 @@ import type { CurrencyCode, EntityId, ISODateString } from "@/types/common";
 import type {
   BookingPaymentStatus,
   DynamicMasterOptionDto,
+  MealAttendanceStatus,
+  MealDayCode,
+  MealDietType,
+  MealSlotCode,
   MealSubscriptionStatus,
-  OwnerMealAttendanceDto,
-  OwnerMealPlanDto,
-  OwnerMealScheduleEntryDto,
-  OwnerMealSubscriptionDto,
+  OwnerMealPlanBillingInterval,
   OwnerResidentOrigin,
   OwnerResidentStatus,
   PublicAmenityDto,
@@ -631,14 +632,66 @@ export interface ResidentServiceRequestDto {
 
 export type ResidentMealRequestType = "ENROLL" | "PAUSE" | "RESUME" | "CANCEL";
 
+export interface ResidentMealScheduleEntryDto {
+  id: EntityId;
+  scheduleReference: string;
+  scheduleDate: ISODateString;
+  dayCode: MealDayCode;
+  dayLabel: string;
+  slotCode: MealSlotCode;
+  slotLabel: string;
+  timeWindow: string;
+  mealName: string;
+  description: string;
+  dietType: MealDietType;
+  dietLabel: string;
+  publishStatus: "PUBLISHED";
+  isDemoMock: true;
+}
+
+export interface ResidentMealPlanDto {
+  id: EntityId;
+  planReference: string;
+  name: string;
+  description: string;
+  includedSlots: MealSlotCode[];
+  dietType: MealDietType;
+  monthlyPrice: number;
+  billingInterval: OwnerMealPlanBillingInterval;
+  isDemoMock: true;
+}
+
+export interface ResidentMealSubscriptionDto {
+  id: EntityId;
+  subscriptionReference: string;
+  mealPlanId: EntityId;
+  mealPlanReference: string;
+  mealPlanName: string;
+  planPrice: number;
+  billingInterval: OwnerMealPlanBillingInterval;
+  startDate: ISODateString;
+  endDate?: ISODateString;
+  status: MealSubscriptionStatus;
+  isDemoMock: true;
+}
+
+export interface ResidentMealAttendanceDto {
+  id: EntityId;
+  attendanceReference: string;
+  attendanceDate: ISODateString;
+  slotCode: MealSlotCode;
+  slotLabel: string;
+  status: MealAttendanceStatus;
+  isDemoMock: true;
+}
+
+/**
+ * Resident-facing meal request DTO (strictly omits tenant orgId, resident/property store IDs,
+ * and internal owner decision / resulting subscription metadata).
+ */
 export interface ResidentMealRequestDto {
   id: EntityId;
   requestReference: string;
-  orgId: EntityId;
-  residentId: EntityId;
-  residentReference: string;
-  residentName: string;
-  propertyId: EntityId;
   requestType: ResidentMealRequestType;
   mealPlanId?: EntityId;
   mealPlanName?: string;
@@ -648,13 +701,21 @@ export interface ResidentMealRequestDto {
   status: ResidentRequestReviewStatus;
   createdAtIso: ISODateString;
   reviewedAtIso?: ISODateString;
-  /**
-   * Owner-only review metadata (stripped by MockResidentPortalRepository before resident serialization).
-   */
+  isDemoMock: true;
+}
+
+/**
+ * Internal runtime store & owner-review record for resident meal requests.
+ */
+export interface StoredResidentMealRequestRecord extends ResidentMealRequestDto {
+  orgId: EntityId;
+  residentId: EntityId;
+  residentReference: string;
+  residentName: string;
+  propertyId: EntityId;
   reviewedBy?: string;
   ownerDecisionNote?: string;
   resultingSubscriptionId?: EntityId;
-  isDemoMock: true;
 }
 
 export interface OwnerResidentMealRequestViewDto {
@@ -750,9 +811,9 @@ export interface ResidentDashboardDto {
   };
   meals: {
     mealsServiceEnabled: boolean;
-    activeSubscription?: OwnerMealSubscriptionDto;
+    activeSubscription?: ResidentMealSubscriptionDto;
     pendingRequest?: ResidentMealRequestDto;
-    todayPublishedMeals: OwnerMealScheduleEntryDto[];
+    todayPublishedMeals: ResidentMealScheduleEntryDto[];
   };
   serviceRequests: {
     openCount: number;
@@ -835,11 +896,11 @@ export interface ResidentMealsWorkspaceDto {
   canSubmitOperationalRequests: boolean;
   mealsServiceEnabled: boolean;
   mealPolicyNote: string;
-  weeklySchedules: OwnerMealScheduleEntryDto[];
-  availablePlans: OwnerMealPlanDto[];
-  currentSubscription?: OwnerMealSubscriptionDto;
-  subscriptionHistory: OwnerMealSubscriptionDto[];
-  attendanceHistory: OwnerMealAttendanceDto[];
+  weeklySchedules: ResidentMealScheduleEntryDto[];
+  availablePlans: ResidentMealPlanDto[];
+  currentSubscription?: ResidentMealSubscriptionDto;
+  subscriptionHistory: ResidentMealSubscriptionDto[];
+  attendanceHistory: ResidentMealAttendanceDto[];
   mealRequests: ResidentMealRequestDto[];
 }
 

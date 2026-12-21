@@ -1,5 +1,6 @@
 import { publicContentService } from "@/mock/services/public-content.service";
 import { publicPropertyService } from "@/mock/services/public-property.service";
+import type { PublicPropertyDetailDto } from "@/types/entities";
 
 export async function getCachedHomepageData() {
   "use cache";
@@ -55,9 +56,13 @@ export async function getCachedSitemapEntries() {
   const detailResults = await Promise.all(
     allItems.map((item) => publicPropertyService.getPropertyBySlug(item.slug)),
   );
-  return detailResults
-    .filter((res) => res.success && res.data.seo?.noIndex !== true)
-    .map((res) => res.data);
+  const visibleDetails: PublicPropertyDetailDto[] = [];
+  for (const res of detailResults) {
+    if (res.success && res.data.seo?.noIndex !== true) {
+      visibleDetails.push(res.data);
+    }
+  }
+  return visibleDetails;
 }
 
 export async function getCachedListingInitialData() {

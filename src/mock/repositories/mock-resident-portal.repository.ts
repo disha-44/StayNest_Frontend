@@ -56,12 +56,21 @@ import type {
   BookingPaymentStatus,
   CreateResidentServiceRequestInput,
   OwnerBookingDto,
+  OwnerMealAttendanceDto,
+  OwnerMealPlanDto,
+  OwnerMealScheduleEntryDto,
+  OwnerMealSubscriptionDto,
   OwnerResidentDto,
   OwnerServiceRequestDto,
   PropertySummaryDto,
   RequestResidentMoveOutNoticeInput,
   ResidentDashboardDto,
+  ResidentMealAttendanceDto,
+  ResidentMealPlanDto,
   ResidentMealRequestDto,
+  ResidentMealRequestType,
+  ResidentMealScheduleEntryDto,
+  ResidentMealSubscriptionDto,
   ResidentMealsWorkspaceDto,
   ResidentMoveOutRequestDto,
   ResidentNoticesWorkspaceDto,
@@ -74,6 +83,7 @@ import type {
   ResidentServiceRequestsWorkspaceDto,
   ResidentStayDetailsDto,
   ServiceRequestActivityEntryDto,
+  StoredResidentMealRequestRecord,
   SubmitResidentMealRequestInput,
   SubmitResidentRenewalInput,
   UpdateResidentSelfProfileInput,
@@ -411,17 +421,83 @@ function toResidentSafeMoveOutRequest(
   };
 }
 
+function toResidentSafeMealSchedule(
+  entry: OwnerMealScheduleEntryDto,
+): ResidentMealScheduleEntryDto {
+  return {
+    id: entry.id,
+    scheduleReference: entry.scheduleReference,
+    scheduleDate: entry.scheduleDate,
+    dayCode: entry.dayCode,
+    dayLabel: entry.dayLabel,
+    slotCode: entry.slotCode,
+    slotLabel: entry.slotLabel,
+    timeWindow: entry.timeWindow,
+    mealName: entry.mealName,
+    description: entry.description,
+    dietType: entry.dietType,
+    dietLabel: entry.dietLabel,
+    publishStatus: "PUBLISHED",
+    isDemoMock: true,
+  };
+}
+
+function toResidentSafeMealPlan(
+  plan: OwnerMealPlanDto,
+): ResidentMealPlanDto {
+  return {
+    id: plan.id,
+    planReference: plan.planReference,
+    name: plan.name,
+    description: plan.description,
+    includedSlots: [...plan.includedSlots],
+    dietType: plan.dietType,
+    monthlyPrice: plan.monthlyPrice,
+    billingInterval: plan.billingInterval,
+    isDemoMock: true,
+  };
+}
+
+function toResidentSafeMealSubscription(
+  sub: OwnerMealSubscriptionDto,
+): ResidentMealSubscriptionDto {
+  return {
+    id: sub.id,
+    subscriptionReference: sub.subscriptionReference,
+    mealPlanId: sub.mealPlanId,
+    mealPlanReference: sub.mealPlanReference,
+    mealPlanName: sub.mealPlanName,
+    planPrice: sub.planPrice,
+    billingInterval: sub.billingInterval,
+    startDate: sub.startDate,
+    endDate: sub.endDate,
+    // Strip orgId, propertyId, residentId/name/room, internal notes, activityLog (staff actors & internal notes), timestamps
+    status: sub.status,
+    isDemoMock: true,
+  };
+}
+
+function toResidentSafeMealAttendance(
+  att: OwnerMealAttendanceDto,
+): ResidentMealAttendanceDto {
+  return {
+    id: att.id,
+    attendanceReference: att.attendanceReference,
+    attendanceDate: att.attendanceDate,
+    slotCode: att.slotCode,
+    slotLabel: att.slotLabel,
+    // Strip orgId, propertyId, residentId/name/room, subscriptionId, internal notes, recordedBy, recordedAtIso
+    status: att.status,
+    isDemoMock: true,
+  };
+}
+
 function toResidentSafeMealRequest(
-  req: ResidentMealRequestDto,
+  req: StoredResidentMealRequestRecord,
 ): ResidentMealRequestDto {
   return {
     id: req.id,
     requestReference: req.requestReference,
-    orgId: req.orgId,
-    residentId: req.residentId,
-    residentReference: req.residentReference,
-    residentName: req.residentName,
-    propertyId: req.propertyId,
     requestType: req.requestType,
     mealPlanId: req.mealPlanId,
     mealPlanName: req.mealPlanName,
@@ -431,7 +507,7 @@ function toResidentSafeMealRequest(
     status: req.status,
     createdAtIso: req.createdAtIso,
     reviewedAtIso: req.reviewedAtIso,
-    // Strip Owner-only decision metadata (reviewedBy, ownerDecisionNote, resultingSubscriptionId)
+    // Strictly strip orgId, residentId/reference/name, propertyId, reviewedBy, ownerDecisionNote, resultingSubscriptionId
     isDemoMock: true,
   };
 }
@@ -508,7 +584,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     );
     const mealsServiceEnabled = mealCfg?.mealsServiceEnabled ?? false;
 
-    const activeSubscription = mealsServiceEnabled
+    const rawActiveSubscription = mealsServiceEnabled
       ? runtimeMealSubscriptions.find(
           (sub) =>
             sub.orgId === caller.orgId &&
@@ -516,6 +592,9 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
             sub.residentId === resident.id &&
             (sub.status === "ACTIVE" || sub.status === "PAUSED"),
         )
+      : undefined;
+    const activeSubscription = rawActiveSubscription
+      ? toResidentSafeMealSubscription(rawActiveSubscription)
       : undefined;
 
     const rawPendingMeal = runtimeResidentMealRequests.find(
@@ -538,6 +617,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
               s.publishStatus === "PUBLISHED",
           )
           .slice(0, 4)
+          .map(toResidentSafeMealSchedule)
       : [];
 
     const rawPendingMoveOut = runtimeResidentMoveOutRequests.find(
@@ -1553,15 +1633,18 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
               s.publishStatus === "PUBLISHED",
           )
           .sort((a, b) => a.scheduleDate.localeCompare(b.scheduleDate))
+          .map(toResidentSafeMealSchedule)
       : [];
 
     const availablePlans = mealsServiceEnabled
-      ? runtimeMealPlans.filter(
-          (p) =>
-            p.orgId === caller.orgId &&
-            p.propertyId === property.id &&
-            p.status === "ACTIVE",
-        )
+      ? runtimeMealPlans
+          .filter(
+            (p) =>
+              p.orgId === caller.orgId &&
+              p.propertyId === property.id &&
+              p.status === "ACTIVE",
+          )
+          .map(toResidentSafeMealPlan)
       : [];
 
     const residentSubscriptions = runtimeMealSubscriptions
@@ -1571,7 +1654,8 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
           s.propertyId === property.id &&
           s.residentId === resident.id,
       )
-      .sort((a, b) => b.startDate.localeCompare(a.startDate));
+      .sort((a, b) => b.startDate.localeCompare(a.startDate))
+      .map(toResidentSafeMealSubscription);
 
     const currentSubscription = residentSubscriptions.find(
       (s) => s.status === "ACTIVE" || s.status === "PAUSED",
@@ -1584,7 +1668,8 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
           a.propertyId === property.id &&
           a.residentId === resident.id,
       )
-      .sort((a, b) => b.attendanceDate.localeCompare(a.attendanceDate));
+      .sort((a, b) => b.attendanceDate.localeCompare(a.attendanceDate))
+      .map(toResidentSafeMealAttendance);
 
     const mealRequests = runtimeResidentMealRequests
       .filter(
@@ -1596,27 +1681,24 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
       .map(toResidentSafeMealRequest);
 
-    return buildSuccess(
-      {
-        propertyId: property.id,
-        propertyName: property.name,
-        residentStatus: resident.residentStatus,
-        canSubmitOperationalRequests:
-          resident.residentStatus === "ACTIVE" ||
-          resident.residentStatus === "NOTICE_PERIOD",
-        mealsServiceEnabled,
-        mealPolicyNote:
-          mealCfg?.mealPolicyNote ??
-          "In-house meal plan policy details are managed by your property desk.",
-        weeklySchedules,
-        availablePlans,
-        currentSubscription,
-        subscriptionHistory: residentSubscriptions,
-        attendanceHistory,
-        mealRequests,
-      },
-      caller.orgId,
-    );
+    return buildSuccess({
+      propertyId: property.id,
+      propertyName: property.name,
+      residentStatus: resident.residentStatus,
+      canSubmitOperationalRequests:
+        resident.residentStatus === "ACTIVE" ||
+        resident.residentStatus === "NOTICE_PERIOD",
+      mealsServiceEnabled,
+      mealPolicyNote:
+        mealCfg?.mealPolicyNote ??
+        "In-house meal plan policy details are managed by your property desk.",
+      weeklySchedules,
+      availablePlans,
+      currentSubscription,
+      subscriptionHistory: residentSubscriptions,
+      attendanceHistory,
+      mealRequests,
+    });
   }
 
   async submitMealRequest(
@@ -1626,6 +1708,48 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
     if (!auth.ok) return buildError(auth.status, auth.message);
     const { caller, resident, property } = auth;
 
+    const rawInput = input as SubmitResidentMealRequestInput & {
+      orgId?: unknown;
+      residentId?: unknown;
+      propertyId?: unknown;
+      status?: unknown;
+      reviewedBy?: unknown;
+      ownerDecisionNote?: unknown;
+      resultingSubscriptionId?: unknown;
+    };
+    if (
+      (rawInput.orgId !== undefined && rawInput.orgId !== caller.orgId) ||
+      (rawInput.residentId !== undefined && rawInput.residentId !== resident.id) ||
+      (rawInput.propertyId !== undefined && rawInput.propertyId !== property.id)
+    ) {
+      return buildError(
+        403,
+        "Access denied: tampered organization, resident, or property identifier is not permitted.",
+      );
+    }
+    if (
+      (rawInput.status !== undefined &&
+        rawInput.status !== "PENDING_OWNER_REVIEW") ||
+      rawInput.reviewedBy !== undefined ||
+      rawInput.ownerDecisionNote !== undefined ||
+      rawInput.resultingSubscriptionId !== undefined
+    ) {
+      return buildError(
+        403,
+        "Residents cannot set approval status or owner review fields on meal requests.",
+      );
+    }
+
+    const validRequestTypes: ResidentMealRequestType[] = [
+      "ENROLL",
+      "PAUSE",
+      "RESUME",
+      "CANCEL",
+    ];
+    if (!validRequestTypes.includes(input.requestType)) {
+      return buildError(422, "Invalid meal request type.");
+    }
+
     if (input.idempotencyKey) {
       const cached = mealRequestIdempotency.get(
         caller,
@@ -1634,7 +1758,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
         input.idempotencyKey,
       );
       if (cached) {
-        return buildSuccess(cached, caller.orgId);
+        return buildSuccess(cached);
       }
     }
     if (shouldSimulateFailure(input.simulateFailure)) {
@@ -1749,7 +1873,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
       "MRQ",
     );
 
-    const reqRecord: ResidentMealRequestDto = {
+    const reqRecord: StoredResidentMealRequestRecord = {
       id: `mrq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       requestReference,
       orgId: caller.orgId,
@@ -1789,7 +1913,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
           safeDto,
         );
       }
-      return buildSuccess(safeDto!, caller.orgId);
+      return buildSuccess(safeDto!);
     } catch {
       return buildError(
         500,
@@ -1840,7 +1964,7 @@ export class MockResidentPortalRepository implements IResidentPortalRepository {
           safeDto = toResidentSafeMealRequest(liveReq);
         },
       );
-      return buildSuccess(safeDto!, caller.orgId);
+      return buildSuccess(safeDto!);
     } catch {
       return buildError(
         500,

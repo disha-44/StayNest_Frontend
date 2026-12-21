@@ -113,8 +113,10 @@ import type {
   OwnerStaffListResultDto,
   OwnerStaffMemberDto,
   OwnerStaffQueryParams,
+  ExportOwnerReportCsvInput,
   PropertySummaryDto,
   PublishCmsContentInput,
+  ReportCsvExportResultDto,
   RecordMealAttendanceInput,
   RecordOwnerPaymentInput,
   RecordResidentNoticeInput,
@@ -639,6 +641,11 @@ export const reportsService = {
     params: OwnerReportsQueryParams,
   ): Promise<ApiResponse<OwnerReportsWorkspaceDto>> {
     return reportsRepo.getOwnerReportsWorkspace(params);
+  },
+  exportOwnerReportCsv(
+    input: ExportOwnerReportCsvInput,
+  ): Promise<ApiResponse<ReportCsvExportResultDto>> {
+    return reportsRepo.exportOwnerReportCsv(input);
   },
 };
 

@@ -1,6 +1,7 @@
 import { generateRequestId } from "@/lib/api/client";
 import { createApiErrorDetail } from "@/lib/api/errors";
 import { getStatusPresentation } from "@/lib/constants/status";
+import { buildCsvContent, buildSafeReportFilename } from "@/lib/utils/csv";
 import { isValidCalendarIsoDate } from "@/lib/validations/public-search";
 import { resolveReportDateRange } from "@/lib/validations/reports";
 import { isServiceRequestUnresolved } from "@/lib/validations/service-request";
@@ -22,26 +23,41 @@ import {
   type VerifiedCallerContext,
 } from "@/mock/repositories/tenant-context";
 import type { ApiResponse } from "@/types/api";
+import type { RoleCode } from "@/types/common";
 import type {
+  ExportOwnerReportCsvInput,
   FinanceCategoryTotalDto,
   MealSlotCode,
   MonthlyFinancePointDto,
+  OwnerBookingDto,
   OwnerBookingsResidentsReportDto,
+  OwnerFinanceResultDto,
   OwnerIncomeExpenseReportDto,
+  OwnerInventoryListResultDto,
   OwnerInventoryReportDto,
   OwnerMealsReportDto,
+  OwnerMealsWorkspaceResultDto,
   OwnerOccupancyReportDto,
+  OwnerPublicInquiryDto,
   OwnerReportsQueryParams,
   OwnerReportsWorkspaceDto,
+  OwnerResidentDto,
+  OwnerRoomInventoryResultDto,
+  OwnerServiceRequestDto,
   OwnerServicesReportDto,
   PropertySummaryDto,
   ReportBookingRowDto,
   ReportBookingTrendPointDto,
+  ReportCsvExportResultDto,
+  ReportExpenseRowDto,
   ReportInventoryCategoryPointDto,
+  ReportInventoryMovementRowDto,
   ReportInventoryReconciliationRowDto,
+  ReportMealAttendanceRowDto,
   ReportMealAttendanceTrendPointDto,
   ReportMealSlotAttendancePointDto,
   ReportPaymentModePointDto,
+  ReportPaymentRowDto,
   ReportResidentCategoryPointDto,
   ReportResidentRowDto,
   ReportRoomOccupancyRowDto,
@@ -105,10 +121,196 @@ function formatShortDateLabel(isoDate: string): string {
   });
 }
 
-function stripInternalNotes<T extends { notes?: string }>(row: T): T {
-  const copy = { ...row };
-  delete copy.notes;
-  return copy;
+const INVENTORY_REPORT_ROLES: ReadonlySet<RoleCode> = new Set([
+  "ORG_OWNER",
+  "ORG_ADMIN",
+  "PROPERTY_MANAGER",
+  "STOREKEEPER",
+]);
+
+const SERVICE_REPORT_ROLES: ReadonlySet<RoleCode> = new Set([
+  "ORG_OWNER",
+  "ORG_ADMIN",
+  "PROPERTY_MANAGER",
+  "RECEPTIONIST",
+  "HOUSEKEEPING",
+  "SECURITY",
+]);
+
+const MEAL_REPORT_ROLES: ReadonlySet<RoleCode> = new Set([
+  "ORG_OWNER",
+  "ORG_ADMIN",
+  "PROPERTY_MANAGER",
+  "KITCHEN_STAFF",
+]);
+
+async function fetchAllBookingsForProperty(
+  propertyId: string,
+): Promise<ApiResponse<OwnerBookingDto[]>> {
+  const byId = new Map<string, OwnerBookingDto>();
+  let page = 1;
+  let lastRequestId = generateRequestId("RPT");
+
+  while (true) {
+    const res = await bookingRepo.listOwnerBookings({
+      propertyId,
+      page,
+      pageSize: 20,
+    });
+    if (!res.success) return res;
+    lastRequestId = res.requestId;
+    for (const item of res.data.items) {
+      byId.set(item.id, item);
+    }
+    if (!res.meta?.pagination?.hasNextPage) break;
+    page += 1;
+    if (page > 200) break;
+  }
+
+  return {
+    success: true,
+    data: Array.from(byId.values()),
+    meta: {
+      source: "mock",
+      timestamp: new Date().toISOString(),
+    },
+    requestId: lastRequestId,
+  };
+}
+
+async function fetchAllResidentsForProperty(
+  propertyId: string,
+): Promise<ApiResponse<OwnerResidentDto[]>> {
+  const byId = new Map<string, OwnerResidentDto>();
+  let page = 1;
+  let lastRequestId = generateRequestId("RPT");
+
+  while (true) {
+    const res = await residentRepo.listOwnerResidents({
+      propertyId,
+      page,
+      pageSize: 24,
+    });
+    if (!res.success) return res;
+    lastRequestId = res.requestId;
+    for (const item of res.data.items) {
+      byId.set(item.id, item);
+    }
+    if (!res.meta?.pagination?.hasNextPage) break;
+    page += 1;
+    if (page > 200) break;
+  }
+
+  return {
+    success: true,
+    data: Array.from(byId.values()),
+    meta: {
+      source: "mock",
+      timestamp: new Date().toISOString(),
+    },
+    requestId: lastRequestId,
+  };
+}
+
+async function fetchAllFinanceForProperty(
+  propertyId: string,
+  fromDate: string,
+  toDate: string,
+): Promise<ApiResponse<OwnerFinanceResultDto>> {
+  const firstRes = await financeRepo.listOwnerFinance({
+    propertyId,
+    period: "CUSTOM",
+    customDateFrom: fromDate,
+    customDateTo: toDate,
+    paymentDateFrom: fromDate,
+    paymentDateTo: toDate,
+    expenseDateFrom: fromDate,
+    expenseDateTo: toDate,
+    paymentPage: 1,
+    expensePage: 1,
+    pageSize: 24,
+  });
+  if (!firstRes.success) return firstRes;
+
+  const payMap = new Map(firstRes.data.payments.map((p) => [p.id, p]));
+  const expMap = new Map(firstRes.data.expenses.map((e) => [e.id, e]));
+  const maxPages = Math.min(
+    200,
+    Math.max(
+      firstRes.data.paymentPagination.totalPages,
+      firstRes.data.expensePagination.totalPages,
+    ),
+  );
+
+  for (let p = 2; p <= maxPages; p++) {
+    const nextRes = await financeRepo.listOwnerFinance({
+      propertyId,
+      period: "CUSTOM",
+      customDateFrom: fromDate,
+      customDateTo: toDate,
+      paymentDateFrom: fromDate,
+      paymentDateTo: toDate,
+      expenseDateFrom: fromDate,
+      expenseDateTo: toDate,
+      paymentPage: Math.min(p, firstRes.data.paymentPagination.totalPages),
+      expensePage: Math.min(p, firstRes.data.expensePagination.totalPages),
+      pageSize: 24,
+    });
+    if (!nextRes.success) return nextRes;
+    for (const pay of nextRes.data.payments) {
+      payMap.set(pay.id, pay);
+    }
+    for (const exp of nextRes.data.expenses) {
+      expMap.set(exp.id, exp);
+    }
+  }
+
+  return {
+    ...firstRes,
+    data: {
+      ...firstRes.data,
+      payments: Array.from(payMap.values()),
+      expenses: Array.from(expMap.values()),
+    },
+  };
+}
+
+async function fetchAllServicesForProperty(
+  propertyId: string,
+  fromDate: string,
+  toDate: string,
+): Promise<ApiResponse<OwnerServiceRequestDto[]>> {
+  const byId = new Map<string, OwnerServiceRequestDto>();
+  let page = 1;
+  let lastRequestId = generateRequestId("RPT");
+
+  while (true) {
+    const res = await serviceRepo.listOwnerServiceRequests({
+      propertyId,
+      reportedDateFrom: fromDate,
+      reportedDateTo: toDate,
+      page,
+      pageSize: 50,
+    });
+    if (!res.success) return res;
+    lastRequestId = res.requestId;
+    for (const item of res.data.items) {
+      byId.set(item.id, item);
+    }
+    if (!res.meta?.pagination?.hasNextPage) break;
+    page += 1;
+    if (page > 200) break;
+  }
+
+  return {
+    success: true,
+    data: Array.from(byId.values()),
+    meta: {
+      source: "mock",
+      timestamp: new Date().toISOString(),
+    },
+    requestId: lastRequestId,
+  };
 }
 
 function mergeMonthlySeries(
@@ -156,7 +358,45 @@ export class MockReportsRepository implements IReportsRepository {
   ): Promise<ApiResponse<OwnerReportsWorkspaceDto>> {
     hydrateRuntimeStore();
 
-    const isOrgWide = params.propertyId === "ALL";
+    const rawParams = params as OwnerReportsQueryParams & { orgId?: unknown };
+    if (rawParams.orgId !== undefined) {
+      // Pre-authorize caller first to verify orgId mismatch safely
+      const preAccess = requireOwnerOrStaffAccess({
+        requiredPermission: "report.export",
+      });
+      if (!preAccess.ok) {
+        return {
+          success: false,
+          error: createApiErrorDetail(preAccess.status, {
+            message: preAccess.message,
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      if (rawParams.orgId !== preAccess.data.caller.orgId) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              "Access denied: tampered organization scope is not permitted for reporting.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+    }
+
+    const cleanPropertyId = params.propertyId?.trim();
+    if (!cleanPropertyId) {
+      return {
+        success: false,
+        error: createApiErrorDetail(422, {
+          message: "Target propertyId is required for reporting.",
+        }),
+        requestId: generateRequestId("ERR"),
+      };
+    }
+
+    const isOrgWide = cleanPropertyId === "ALL";
     let caller: VerifiedCallerContext;
     let targetProperties: PropertySummaryDto[];
     let reportProperty: PropertySummaryDto;
@@ -218,7 +458,7 @@ export class MockReportsRepository implements IReportsRepository {
       };
     } else {
       const access = requireOwnerOrStaffAccess({
-        propertyId: params.propertyId,
+        propertyId: cleanPropertyId,
         requiredPermission: "report.export",
       });
       if (!access.ok || !access.data.property) {
@@ -255,10 +495,41 @@ export class MockReportsRepository implements IReportsRepository {
 
     const { key: periodKey, label: periodLabel, fromDate, toDate } = resolvedRange;
 
+    // Granular section permission flags
+    const canViewOccupancy = hasCallerPermission(caller, "room.publish");
+    const canViewBookings = hasCallerPermission(caller, "booking.create");
+    const canViewResidents = hasCallerPermission(caller, "stay.checkin");
     const canViewFinance = hasCallerPermission(caller, "invoice.issue");
+    const canViewInventory =
+      hasCallerPermission(caller, "stock.issue") &&
+      INVENTORY_REPORT_ROLES.has(caller.role);
+    const canViewInventoryCosts =
+      hasCallerPermission(caller, "invoice.issue") ||
+      hasCallerPermission(caller, "property.manage") ||
+      caller.role === "ORG_OWNER" ||
+      caller.role === "ORG_ADMIN";
+    const canViewServices =
+      hasCallerPermission(caller, "workorder.assign") &&
+      SERVICE_REPORT_ROLES.has(caller.role);
+    const canViewMeals =
+      MEAL_REPORT_ROLES.has(caller.role) &&
+      (caller.role === "KITCHEN_STAFF" ||
+        hasCallerPermission(caller, "property.manage") ||
+        hasCallerPermission(caller, "stay.checkin"));
 
-    // Fetch read-only aggregates concurrently from authoritative module repositories
-    const perPropertyResults = await Promise.all(
+    // Fetch ONLY authorized read-only aggregates concurrently with complete multi-page fetching
+    type PropertyBundle = {
+      roomsRes: ApiResponse<OwnerRoomInventoryResultDto> | null;
+      bookingsRes: ApiResponse<OwnerBookingDto[]> | null;
+      inquiriesRes: ApiResponse<OwnerPublicInquiryDto[]> | null;
+      residentsRes: ApiResponse<OwnerResidentDto[]> | null;
+      financeRes: ApiResponse<OwnerFinanceResultDto> | null;
+      inventoryRes: ApiResponse<OwnerInventoryListResultDto> | null;
+      servicesRes: ApiResponse<OwnerServiceRequestDto[]> | null;
+      mealsRes: ApiResponse<OwnerMealsWorkspaceResultDto> | null;
+    };
+
+    const perPropertyResults: PropertyBundle[] = await Promise.all(
       targetProperties.map(async (prop) => {
         const [
           roomsRes,
@@ -270,36 +541,33 @@ export class MockReportsRepository implements IReportsRepository {
           servicesRes,
           mealsRes,
         ] = await Promise.all([
-          roomRepo.listOwnerRooms({ propertyId: prop.id, pageSize: 100 }),
-          bookingRepo.listOwnerBookings({ propertyId: prop.id, pageSize: 100 }),
-          bookingRepo.listPropertyInquiries(prop.id),
-          residentRepo.listOwnerResidents({ propertyId: prop.id, pageSize: 100 }),
+          canViewOccupancy
+            ? roomRepo.listOwnerRooms({ propertyId: prop.id, pageSize: 100 })
+            : Promise.resolve(null),
+          canViewBookings
+            ? fetchAllBookingsForProperty(prop.id)
+            : Promise.resolve(null),
+          canViewBookings
+            ? bookingRepo.listPropertyInquiries(prop.id)
+            : Promise.resolve(null),
+          canViewResidents
+            ? fetchAllResidentsForProperty(prop.id)
+            : Promise.resolve(null),
           canViewFinance
-            ? financeRepo.listOwnerFinance({
+            ? fetchAllFinanceForProperty(prop.id, fromDate, toDate)
+            : Promise.resolve(null),
+          canViewInventory
+            ? inventoryRepo.listOwnerInventory({
                 propertyId: prop.id,
-                period: "CUSTOM",
-                customDateFrom: fromDate,
-                customDateTo: toDate,
-                paymentDateFrom: fromDate,
-                paymentDateTo: toDate,
-                expenseDateFrom: fromDate,
-                expenseDateTo: toDate,
                 pageSize: 100,
               })
             : Promise.resolve(null),
-          inventoryRepo.listOwnerInventory({
-            propertyId: prop.id,
-            pageSize: 100,
-          }),
-          serviceRepo.listOwnerServiceRequests({
-            propertyId: prop.id,
-            reportedDateFrom: fromDate,
-            reportedDateTo: toDate,
-            pageSize: 100,
-          }),
-          mealsRepo.getOwnerMealsWorkspace({
-            propertyId: prop.id,
-          }),
+          canViewServices
+            ? fetchAllServicesForProperty(prop.id, fromDate, toDate)
+            : Promise.resolve(null),
+          canViewMeals
+            ? mealsRepo.getOwnerMealsWorkspace({ propertyId: prop.id })
+            : Promise.resolve(null),
         ]);
         return {
           roomsRes,
@@ -314,33 +582,39 @@ export class MockReportsRepository implements IReportsRepository {
       }),
     );
 
+    let occupancyRestricted = !canViewOccupancy;
+    let bookingsRestricted = !canViewBookings;
+    let residentsRestricted = !canViewResidents;
     let incomeExpensesRestricted = !canViewFinance;
+    let inventoryRestricted = !canViewInventory;
+    let servicesRestricted = !canViewServices;
+    let mealsRestricted = !canViewMeals;
+
     for (const bundle of perPropertyResults) {
-      const checks = [
-        bundle.roomsRes,
-        bundle.bookingsRes,
-        bundle.inquiriesRes,
-        bundle.residentsRes,
-        bundle.inventoryRes,
-        bundle.servicesRes,
-        bundle.mealsRes,
+      const domainChecks: Array<{
+        res: ApiResponse<unknown> | null;
+        onForbidden: () => void;
+      }> = [
+        { res: bundle.roomsRes, onForbidden: () => { occupancyRestricted = true; } },
+        { res: bundle.bookingsRes, onForbidden: () => { bookingsRestricted = true; } },
+        { res: bundle.inquiriesRes, onForbidden: () => { bookingsRestricted = true; } },
+        { res: bundle.residentsRes, onForbidden: () => { residentsRestricted = true; } },
+        { res: bundle.financeRes, onForbidden: () => { incomeExpensesRestricted = true; } },
+        { res: bundle.inventoryRes, onForbidden: () => { inventoryRestricted = true; } },
+        { res: bundle.servicesRes, onForbidden: () => { servicesRestricted = true; } },
+        { res: bundle.mealsRes, onForbidden: () => { mealsRestricted = true; } },
       ];
-      const failed = checks.find((r) => !r.success);
-      if (failed && !failed.success) {
-        return {
-          success: false,
-          error: failed.error,
-          requestId: failed.requestId,
-        };
-      }
-      if (bundle.financeRes && !bundle.financeRes.success) {
-        if (bundle.financeRes.error.status === 403) {
-          incomeExpensesRestricted = true;
+
+      for (const check of domainChecks) {
+        if (!check.res || check.res.success) continue;
+        if (check.res.error.status === 403) {
+          check.onForbidden();
         } else {
+          // Never silently swallow non-403 repository/data errors (401/404/422/500) into zeroed reports
           return {
             success: false,
-            error: bundle.financeRes.error,
-            requestId: bundle.financeRes.requestId,
+            error: check.res.error,
+            requestId: check.res.requestId,
           };
         }
       }
@@ -349,9 +623,11 @@ export class MockReportsRepository implements IReportsRepository {
     // -------------------------------------------------------------------------
     // 1. Occupancy & Rooms (strictly bed-state snapshot; Held/Blocked != Occupied)
     // -------------------------------------------------------------------------
-    const rawRooms = perPropertyResults
-      .flatMap((b) => (b.roomsRes.success ? b.roomsRes.data.items : []))
-      .filter((room) => room.orgId === caller.orgId);
+    const rawRooms = occupancyRestricted
+      ? []
+      : perPropertyResults
+          .flatMap((b) => (b.roomsRes?.success ? b.roomsRes.data.items : []))
+          .filter((room) => room.orgId === caller.orgId);
     const roomRows: ReportRoomOccupancyRowDto[] = rawRooms.map((room) => {
       const totalBeds = room.beds.length;
       const occupiedBeds = room.beds.filter((b) => b.state === "OCCUPIED").length;
@@ -409,43 +685,68 @@ export class MockReportsRepository implements IReportsRepository {
       catOccupancyMap.set(row.roomCategoryName, existing);
     }
 
-    const occupancy: OwnerOccupancyReportDto = {
-      scopeLabel: "Current Physical Snapshot",
-      snapshotNote:
-        "Bed utilization reflects live room & bed states for this property (Held and Blocked beds are excluded from Occupied counts). Historical daily bed occupancy snapshots are not recorded in demo storage.",
-      totalRooms: roomRows.length,
-      publishedRooms: roomRows.filter((r) => r.listingStatus === "PUBLISHED").length,
-      draftOrUnlistedRooms: roomRows.filter((r) => r.listingStatus !== "PUBLISHED").length,
-      totalBedCapacity,
-      occupiedBeds,
-      availableBeds,
-      heldBeds,
-      blockedBeds,
-      occupancyPercent:
-        totalBedCapacity > 0
-          ? Math.round((occupiedBeds / totalBedCapacity) * 100)
-          : 0,
-      byRoomCategory: Array.from(catOccupancyMap.values()),
-      roomRows,
-    };
+    const occupancy: OwnerOccupancyReportDto = occupancyRestricted
+      ? {
+          scopeLabel: "Current Physical Snapshot — Restricted",
+          snapshotNote:
+            "Occupancy and room analytics require room management permission (room.publish).",
+          isRestricted: true,
+          restrictedReason:
+            "Occupancy report is restricted for your role (requires room.publish).",
+          totalRooms: 0,
+          publishedRooms: 0,
+          draftOrUnlistedRooms: 0,
+          totalBedCapacity: 0,
+          occupiedBeds: 0,
+          availableBeds: 0,
+          heldBeds: 0,
+          blockedBeds: 0,
+          occupancyPercent: 0,
+          byRoomCategory: [],
+          roomRows: [],
+        }
+      : {
+          scopeLabel: "Current Physical Snapshot",
+          snapshotNote:
+            "Bed utilization reflects live room & bed states for this property (Held and Blocked beds are excluded from Occupied counts). Historical daily bed occupancy snapshots are not recorded in demo storage.",
+          isRestricted: false,
+          totalRooms: roomRows.length,
+          publishedRooms: roomRows.filter((r) => r.listingStatus === "PUBLISHED").length,
+          draftOrUnlistedRooms: roomRows.filter((r) => r.listingStatus !== "PUBLISHED").length,
+          totalBedCapacity,
+          occupiedBeds,
+          availableBeds,
+          heldBeds,
+          blockedBeds,
+          occupancyPercent:
+            totalBedCapacity > 0
+              ? Math.round((occupiedBeds / totalBedCapacity) * 100)
+              : 0,
+          byRoomCategory: Array.from(catOccupancyMap.values()),
+          roomRows,
+        };
 
     // -------------------------------------------------------------------------
     // 2. Bookings (created in period) & Residents (deduplicated + privacy-safe)
     // -------------------------------------------------------------------------
-    const periodBookings = perPropertyResults
-      .flatMap((b) => (b.bookingsRes.success ? b.bookingsRes.data.items : []))
-      .filter(
-        (b) =>
-          b.orgId === caller.orgId &&
-          isWithinRange(b.createdAtIso, fromDate, toDate),
-      );
-    const periodInquiries = perPropertyResults
-      .flatMap((b) => (b.inquiriesRes.success ? b.inquiriesRes.data : []))
-      .filter(
-        (inq) =>
-          (!inq.orgId || inq.orgId === caller.orgId) &&
-          isWithinRange(inq.createdAtIso, fromDate, toDate),
-      );
+    const periodBookings = bookingsRestricted
+      ? []
+      : perPropertyResults
+          .flatMap((b) => (b.bookingsRes?.success ? b.bookingsRes.data : []))
+          .filter(
+            (b) =>
+              b.orgId === caller.orgId &&
+              isWithinRange(b.createdAtIso, fromDate, toDate),
+          );
+    const periodInquiries = bookingsRestricted
+      ? []
+      : perPropertyResults
+          .flatMap((b) => (b.inquiriesRes?.success ? b.inquiriesRes.data : []))
+          .filter(
+            (inq) =>
+              (!inq.orgId || inq.orgId === caller.orgId) &&
+              isWithinRange(inq.createdAtIso, fromDate, toDate),
+          );
 
     const bookingStatusCounts = new Map<string, number>();
     for (const b of periodBookings) {
@@ -511,10 +812,12 @@ export class MockReportsRepository implements IReportsRepository {
 
     // Deduplicate residents strictly by ID
     const uniqueResidentMap = new Map(
-      perPropertyResults
-        .flatMap((b) => (b.residentsRes.success ? b.residentsRes.data.items : []))
-        .filter((res) => res.orgId === caller.orgId)
-        .map((res) => [res.id, res]),
+      (residentsRestricted
+        ? []
+        : perPropertyResults
+            .flatMap((b) => (b.residentsRes?.success ? b.residentsRes.data : []))
+            .filter((res) => res.orgId === caller.orgId)
+      ).map((res) => [res.id, res]),
     );
     const uniqueResidents = Array.from(uniqueResidentMap.values());
 
@@ -557,10 +860,27 @@ export class MockReportsRepository implements IReportsRepository {
       sourceBookingReference: res.sourceBookingReference,
     }));
 
+    const bookingsResidentsBothRestricted =
+      bookingsRestricted && residentsRestricted;
+    const bookingsResidentsRestrictedReason = bookingsResidentsBothRestricted
+      ? "Bookings and resident reports are restricted for your role (require booking.create and stay.checkin)."
+      : bookingsRestricted
+        ? "Bookings portion is restricted for your role (requires booking.create)."
+        : residentsRestricted
+          ? "Residents portion is restricted for your role (requires stay.checkin)."
+          : undefined;
+
     const bookingsResidents: OwnerBookingsResidentsReportDto = {
-      bookingsScopeLabel: `Bookings & Inquiries Created (${periodLabel})`,
-      residentsSnapshotNote:
-        "Resident totals show unique current resident profiles alongside move-ins scheduled/completed during the selected period. Cancelled/Rejected bookings are never counted as confirmed occupancy.",
+      bookingsScopeLabel: bookingsRestricted
+        ? `Bookings & Inquiries (${periodLabel}) — Restricted`
+        : `Bookings & Inquiries Created (${periodLabel})`,
+      residentsSnapshotNote: residentsRestricted
+        ? "Resident roster reporting requires stay management permission (stay.checkin)."
+        : "Resident totals show unique current resident profiles alongside move-ins scheduled/completed during the selected period. Cancelled/Rejected bookings are never counted as confirmed occupancy.",
+      isRestricted: bookingsResidentsBothRestricted,
+      restrictedReason: bookingsResidentsRestrictedReason,
+      bookingsRestricted,
+      residentsRestricted,
       totalBookingsInPeriod: periodBookings.length,
       confirmedBookingsInPeriod: periodBookings.filter(
         (b) => b.bookingStatus === "CONFIRMED",
@@ -622,8 +942,29 @@ export class MockReportsRepository implements IReportsRepository {
     const rawExpenses = financePayloads
       .flatMap((f) => f.expenses)
       .filter((e) => e.orgId === caller.orgId);
-    const sanitizedPaymentRows = rawPayments.map(stripInternalNotes);
-    const sanitizedExpenseRows = rawExpenses.map(stripInternalNotes);
+
+    const sanitizedPaymentRows: ReportPaymentRowDto[] = rawPayments.map((p) => ({
+      id: p.id,
+      paymentReference: p.paymentReference,
+      bookingReference: p.bookingReference,
+      payerName: p.payerName,
+      categoryLabel: p.categoryLabel,
+      paymentModeLabel: p.paymentModeLabel,
+      amount: p.amount,
+      paymentDate: p.paymentDate,
+      recordedStatus: p.recordedStatus,
+    }));
+
+    const sanitizedExpenseRows: ReportExpenseRowDto[] = rawExpenses.map((e) => ({
+      id: e.id,
+      expenseReference: e.expenseReference,
+      categoryLabel: e.categoryLabel,
+      description: e.description,
+      amount: e.amount,
+      expenseDate: e.expenseDate,
+      paymentModeLabel: e.paymentModeLabel,
+      expenseStatus: e.expenseStatus,
+    }));
 
     const totalIncomeCollected = financePayloads.reduce(
       (sum, f) => sum + f.summary.totalIncomeCollected,
@@ -739,9 +1080,13 @@ export class MockReportsRepository implements IReportsRepository {
     // -------------------------------------------------------------------------
     // 4. Inventory (Current stock snapshot + period-filtered stock ledger)
     // -------------------------------------------------------------------------
-    const inventoryPayloads = perPropertyResults
-      .map((b) => (b.inventoryRes.success ? b.inventoryRes.data : null))
-      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const inventoryPayloads = inventoryRestricted
+      ? []
+      : perPropertyResults
+          .map((b) =>
+            b.inventoryRes && b.inventoryRes.success ? b.inventoryRes.data : null,
+          )
+          .filter((x): x is NonNullable<typeof x> => x !== null);
     const invItems = inventoryPayloads
       .flatMap((inv) => inv.allPropertyItems)
       .filter((item) => item.orgId === caller.orgId);
@@ -760,7 +1105,7 @@ export class MockReportsRepository implements IReportsRepository {
     const reconciliationRows: ReportInventoryReconciliationRowDto[] =
       invItems.map((item) => {
         const ledgerSum = ledgerSumByItem.get(item.id) ?? 0;
-        return {
+        const row: ReportInventoryReconciliationRowDto = {
           id: item.id,
           sku: item.sku,
           name: item.name,
@@ -771,8 +1116,11 @@ export class MockReportsRepository implements IReportsRepository {
           isReconciled: item.currentStock === ledgerSum,
           reorderLevel: item.reorderLevel,
           stockStatus: item.stockStatus,
-          unitCost: item.unitCost,
         };
+        if (canViewInventoryCosts && item.unitCost !== undefined) {
+          row.unitCost = item.unitCost;
+        }
+        return row;
       });
 
     const catInvMap = new Map<string, ReportInventoryCategoryPointDto>();
@@ -795,7 +1143,27 @@ export class MockReportsRepository implements IReportsRepository {
     const periodMovements = allTransactions.filter((tx) =>
       isWithinRange(tx.transactionDate, fromDate, toDate),
     );
-    const sanitizedMovementRows = periodMovements.map(stripInternalNotes);
+    const sanitizedMovementRows: ReportInventoryMovementRowDto[] =
+      periodMovements.map((tx) => {
+        const row: ReportInventoryMovementRowDto = {
+          id: tx.id,
+          transactionRef: tx.transactionRef,
+          itemId: tx.itemId,
+          itemSku: tx.itemSku,
+          itemName: tx.itemName,
+          unitShortLabel: tx.unitShortLabel,
+          transactionType: tx.transactionType,
+          quantityDelta: tx.quantityDelta,
+          previousBalance: tx.previousBalance,
+          resultingBalance: tx.resultingBalance,
+          transactionDate: tx.transactionDate,
+          purposeLabel: tx.purposeLabel,
+        };
+        if (canViewInventoryCosts && tx.supplierReference) {
+          row.supplierReference = tx.supplierReference;
+        }
+        return row;
+      });
     const stockInUnitsInPeriod = periodMovements
       .filter((tx) => tx.transactionType === "STOCK_IN" || tx.transactionType === "OPENING")
       .reduce((sum, tx) => sum + tx.quantityDelta, 0);
@@ -806,52 +1174,82 @@ export class MockReportsRepository implements IReportsRepository {
       .filter((tx) => tx.transactionType === "ADJUSTMENT")
       .reduce((sum, tx) => sum + tx.quantityDelta, 0);
 
-    const costedSummaries = inventoryPayloads
-      .map((inv) => inv.summary.totalStockValue)
-      .filter((val): val is number => val !== null);
+    const costedSummaries = canViewInventoryCosts
+      ? inventoryPayloads
+          .map((inv) => inv.summary.totalStockValue)
+          .filter((val): val is number => val !== null)
+      : [];
     const aggregatedStockValue =
-      costedSummaries.length > 0
+      canViewInventoryCosts && costedSummaries.length > 0
         ? costedSummaries.reduce((sum, val) => sum + val, 0)
         : null;
 
-    const inventory: OwnerInventoryReportDto = {
-      stockSnapshotNote:
-        "Stock balances reflect current reconciled item quantities; movements below are filtered by the selected reporting period. Costed inventory valuation is separate from Finance expenses.",
-      movementsScopeLabel: `Stock Movements (${periodLabel})`,
-      totalItems: inventoryPayloads.reduce(
-        (sum, inv) => sum + inv.summary.totalItems,
-        0,
-      ),
-      activeItemsCount: inventoryPayloads.reduce(
-        (sum, inv) => sum + inv.summary.activeItemsCount,
-        0,
-      ),
-      lowStockCount: inventoryPayloads.reduce(
-        (sum, inv) => sum + inv.summary.lowStockCount,
-        0,
-      ),
-      outOfStockCount: inventoryPayloads.reduce(
-        (sum, inv) => sum + inv.summary.outOfStockCount,
-        0,
-      ),
-      reconciledItemsCount: reconciliationRows.filter((r) => r.isReconciled).length,
-      mismatchedItemsCount: reconciliationRows.filter((r) => !r.isReconciled).length,
-      costedStockValue: aggregatedStockValue,
-      periodMovementsCount: periodMovements.length,
-      stockInUnitsInPeriod,
-      stockOutUnitsInPeriod,
-      adjustmentNetInPeriod,
-      stockByCategory: Array.from(catInvMap.values()),
-      reconciliationRows,
-      movementRows: sanitizedMovementRows,
-    };
+    const inventory: OwnerInventoryReportDto = inventoryRestricted
+      ? {
+          stockSnapshotNote:
+            "Inventory analytics require stock permission (stock.issue).",
+          movementsScopeLabel: `Stock Movements (${periodLabel}) — Restricted`,
+          isRestricted: true,
+          restrictedReason:
+            "Inventory report is restricted for your role (requires stock.issue).",
+          hasCostAccess: false,
+          totalItems: 0,
+          activeItemsCount: 0,
+          lowStockCount: 0,
+          outOfStockCount: 0,
+          reconciledItemsCount: 0,
+          mismatchedItemsCount: 0,
+          costedStockValue: null,
+          periodMovementsCount: 0,
+          stockInUnitsInPeriod: 0,
+          stockOutUnitsInPeriod: 0,
+          adjustmentNetInPeriod: 0,
+          stockByCategory: [],
+          reconciliationRows: [],
+          movementRows: [],
+        }
+      : {
+          stockSnapshotNote:
+            "Stock balances reflect current reconciled item quantities; movements below are filtered by the selected reporting period. Costed inventory valuation is separate from Finance expenses.",
+          movementsScopeLabel: `Stock Movements (${periodLabel})`,
+          isRestricted: false,
+          hasCostAccess: canViewInventoryCosts,
+          totalItems: inventoryPayloads.reduce(
+            (sum, inv) => sum + inv.summary.totalItems,
+            0,
+          ),
+          activeItemsCount: inventoryPayloads.reduce(
+            (sum, inv) => sum + inv.summary.activeItemsCount,
+            0,
+          ),
+          lowStockCount: inventoryPayloads.reduce(
+            (sum, inv) => sum + inv.summary.lowStockCount,
+            0,
+          ),
+          outOfStockCount: inventoryPayloads.reduce(
+            (sum, inv) => sum + inv.summary.outOfStockCount,
+            0,
+          ),
+          reconciledItemsCount: reconciliationRows.filter((r) => r.isReconciled).length,
+          mismatchedItemsCount: reconciliationRows.filter((r) => !r.isReconciled).length,
+          costedStockValue: aggregatedStockValue,
+          periodMovementsCount: periodMovements.length,
+          stockInUnitsInPeriod,
+          stockOutUnitsInPeriod,
+          adjustmentNetInPeriod,
+          stockByCategory: Array.from(catInvMap.values()),
+          reconciliationRows,
+          movementRows: sanitizedMovementRows,
+        };
 
     // -------------------------------------------------------------------------
     // 5. Services & Maintenance (period-filtered by reportedDate)
     // -------------------------------------------------------------------------
-    const periodRequests = perPropertyResults
-      .flatMap((b) => (b.servicesRes.success ? b.servicesRes.data.items : []))
-      .filter((req) => req.orgId === caller.orgId);
+    const periodRequests = servicesRestricted
+      ? []
+      : perPropertyResults
+          .flatMap((b) => (b.servicesRes?.success ? b.servicesRes.data : []))
+          .filter((req) => req.orgId === caller.orgId);
     const srvCatMap = new Map<string, ReportServiceCategoryPointDto>();
     const srvStatusMap = new Map<string, number>();
 
@@ -885,48 +1283,72 @@ export class MockReportsRepository implements IReportsRepository {
       assignedStaffName: req.assignedStaffName,
     }));
 
-    const services: OwnerServicesReportDto = {
-      scopeLabel: `Requests Reported (${periodLabel})`,
-      totalRequestsInPeriod: periodRequests.length,
-      newCount: srvStatusMap.get("NEW") ?? 0,
-      assignedCount: srvStatusMap.get("ASSIGNED") ?? 0,
-      inProgressCount: srvStatusMap.get("IN_PROGRESS") ?? 0,
-      onHoldCount: srvStatusMap.get("ON_HOLD") ?? 0,
-      resolvedCount: srvStatusMap.get("RESOLVED") ?? 0,
-      closedAndCancelledCount:
-        (srvStatusMap.get("CLOSED") ?? 0) +
-        (srvStatusMap.get("CANCELLED") ?? 0),
-      highUrgentUnresolvedCount: periodRequests.filter(
-        (r) =>
-          isServiceRequestUnresolved(r.status) &&
-          (r.priority === "HIGH" || r.priority === "URGENT"),
-      ).length,
-      overdueUnresolvedCount: periodRequests.filter((r) => r.isOverdue).length,
-      byCategory: Array.from(srvCatMap.values()),
-      byStatus: [
-        "NEW",
-        "ASSIGNED",
-        "IN_PROGRESS",
-        "ON_HOLD",
-        "RESOLVED",
-        "CLOSED",
-        "CANCELLED",
-      ]
-        .map((code) => ({
-          code,
-          label: getStatusPresentation(code === "NEW" ? "NEW_REQUEST" : code).label,
-          count: srvStatusMap.get(code) ?? 0,
-        }))
-        .filter((s) => s.count > 0),
-      requestRows,
-    };
+    const services: OwnerServicesReportDto = servicesRestricted
+      ? {
+          scopeLabel: `Requests Reported (${periodLabel}) — Restricted`,
+          isRestricted: true,
+          restrictedReason:
+            "Service & maintenance report is restricted for your role (requires workorder.assign).",
+          totalRequestsInPeriod: 0,
+          newCount: 0,
+          assignedCount: 0,
+          inProgressCount: 0,
+          onHoldCount: 0,
+          resolvedCount: 0,
+          closedAndCancelledCount: 0,
+          highUrgentUnresolvedCount: 0,
+          overdueUnresolvedCount: 0,
+          byCategory: [],
+          byStatus: [],
+          requestRows: [],
+        }
+      : {
+          scopeLabel: `Requests Reported (${periodLabel})`,
+          isRestricted: false,
+          totalRequestsInPeriod: periodRequests.length,
+          newCount: srvStatusMap.get("NEW") ?? 0,
+          assignedCount: srvStatusMap.get("ASSIGNED") ?? 0,
+          inProgressCount: srvStatusMap.get("IN_PROGRESS") ?? 0,
+          onHoldCount: srvStatusMap.get("ON_HOLD") ?? 0,
+          resolvedCount: srvStatusMap.get("RESOLVED") ?? 0,
+          closedAndCancelledCount:
+            (srvStatusMap.get("CLOSED") ?? 0) +
+            (srvStatusMap.get("CANCELLED") ?? 0),
+          highUrgentUnresolvedCount: periodRequests.filter(
+            (r) =>
+              isServiceRequestUnresolved(r.status) &&
+              (r.priority === "HIGH" || r.priority === "URGENT"),
+          ).length,
+          overdueUnresolvedCount: periodRequests.filter((r) => r.isOverdue).length,
+          byCategory: Array.from(srvCatMap.values()),
+          byStatus: [
+            "NEW",
+            "ASSIGNED",
+            "IN_PROGRESS",
+            "ON_HOLD",
+            "RESOLVED",
+            "CLOSED",
+            "CANCELLED",
+          ]
+            .map((code) => ({
+              code,
+              label: getStatusPresentation(code === "NEW" ? "NEW_REQUEST" : code).label,
+              count: srvStatusMap.get(code) ?? 0,
+            }))
+            .filter((s) => s.count > 0),
+          requestRows,
+        };
 
     // -------------------------------------------------------------------------
     // 6. Meals & Dining (Explicit attendance only, respects mealsServiceEnabled)
     // -------------------------------------------------------------------------
-    const mealsPayloads = perPropertyResults
-      .map((b) => (b.mealsRes.success ? b.mealsRes.data : null))
-      .filter((x): x is NonNullable<typeof x> => x !== null);
+    const mealsPayloads = mealsRestricted
+      ? []
+      : perPropertyResults
+          .map((b) =>
+            b.mealsRes && b.mealsRes.success ? b.mealsRes.data : null,
+          )
+          .filter((x): x is NonNullable<typeof x> => x !== null);
     const enabledMealsPayloads = mealsPayloads.filter(
       (ml) => ml.config.mealsServiceEnabled,
     );
@@ -945,7 +1367,19 @@ export class MockReportsRepository implements IReportsRepository {
           isWithinRange(a.attendanceDate, fromDate, toDate),
       ),
     );
-    const sanitizedAttendanceRows = periodAttendance.map(stripInternalNotes);
+    const sanitizedAttendanceRows: ReportMealAttendanceRowDto[] =
+      periodAttendance.map((att) => ({
+        id: att.id,
+        attendanceReference: att.attendanceReference,
+        attendanceDate: att.attendanceDate,
+        slotCode: att.slotCode,
+        slotLabel: att.slotLabel,
+        residentReference: att.residentReference,
+        residentName: att.residentName,
+        assignedRoomNo: att.assignedRoomNo,
+        status: att.status,
+        isSubscribed: Boolean(att.subscriptionId),
+      }));
 
     const slotOrder: MealSlotCode[] = ["BREAKFAST", "LUNCH", "SNACKS", "DINNER"];
     const slotLabels = new Map(
@@ -990,42 +1424,64 @@ export class MockReportsRepository implements IReportsRepository {
         ...counts,
       }));
 
-    const meals: OwnerMealsReportDto = {
-      scopeLabel: `Meals & Attendance (${periodLabel})`,
-      mealsServiceEnabled: enabled,
-      activePlansCount: enabledMealsPayloads.reduce(
-        (sum, ml) => sum + ml.summary.activePlansCount,
-        0,
-      ),
-      activeSubscriptionsCount: enabledMealsPayloads.reduce(
-        (sum, ml) => sum + ml.summary.activeSubscriptionsCount,
-        0,
-      ),
-      pausedSubscriptionsCount: enabledMealsPayloads.reduce(
-        (sum, ml) => sum + ml.summary.pausedSubscriptionsCount,
-        0,
-      ),
-      scheduledMealsInPeriod: periodSchedules.length,
-      publishedMealsInPeriod: periodSchedules.filter(
-        (s) => s.publishStatus === "PUBLISHED",
-      ).length,
-      draftMealsInPeriod: periodSchedules.filter(
-        (s) => s.publishStatus === "DRAFT",
-      ).length,
-      attendanceTotalInPeriod: periodAttendance.length,
-      presentCountInPeriod: periodAttendance.filter(
-        (a) => a.status === "PRESENT",
-      ).length,
-      skippedCountInPeriod: periodAttendance.filter(
-        (a) => a.status === "SKIPPED",
-      ).length,
-      guestMealCountInPeriod: periodAttendance.filter(
-        (a) => a.status === "GUEST_MEAL",
-      ).length,
-      attendanceBySlot,
-      attendanceTrendByDate,
-      attendanceRows: sanitizedAttendanceRows,
-    };
+    const meals: OwnerMealsReportDto = mealsRestricted
+      ? {
+          scopeLabel: `Meals & Attendance (${periodLabel}) — Restricted`,
+          isRestricted: true,
+          restrictedReason:
+            "Meals & dining report is restricted for your role (requires stay.checkin, property.manage, or Kitchen Staff access).",
+          mealsServiceEnabled: false,
+          activePlansCount: 0,
+          activeSubscriptionsCount: 0,
+          pausedSubscriptionsCount: 0,
+          scheduledMealsInPeriod: 0,
+          publishedMealsInPeriod: 0,
+          draftMealsInPeriod: 0,
+          attendanceTotalInPeriod: 0,
+          presentCountInPeriod: 0,
+          skippedCountInPeriod: 0,
+          guestMealCountInPeriod: 0,
+          attendanceBySlot: [],
+          attendanceTrendByDate: [],
+          attendanceRows: [],
+        }
+      : {
+          scopeLabel: `Meals & Attendance (${periodLabel})`,
+          isRestricted: false,
+          mealsServiceEnabled: enabled,
+          activePlansCount: enabledMealsPayloads.reduce(
+            (sum, ml) => sum + ml.summary.activePlansCount,
+            0,
+          ),
+          activeSubscriptionsCount: enabledMealsPayloads.reduce(
+            (sum, ml) => sum + ml.summary.activeSubscriptionsCount,
+            0,
+          ),
+          pausedSubscriptionsCount: enabledMealsPayloads.reduce(
+            (sum, ml) => sum + ml.summary.pausedSubscriptionsCount,
+            0,
+          ),
+          scheduledMealsInPeriod: periodSchedules.length,
+          publishedMealsInPeriod: periodSchedules.filter(
+            (s) => s.publishStatus === "PUBLISHED",
+          ).length,
+          draftMealsInPeriod: periodSchedules.filter(
+            (s) => s.publishStatus === "DRAFT",
+          ).length,
+          attendanceTotalInPeriod: periodAttendance.length,
+          presentCountInPeriod: periodAttendance.filter(
+            (a) => a.status === "PRESENT",
+          ).length,
+          skippedCountInPeriod: periodAttendance.filter(
+            (a) => a.status === "SKIPPED",
+          ).length,
+          guestMealCountInPeriod: periodAttendance.filter(
+            (a) => a.status === "GUEST_MEAL",
+          ).length,
+          attendanceBySlot,
+          attendanceTrendByDate,
+          attendanceRows: sanitizedAttendanceRows,
+        };
 
     return buildSuccess(
       {
@@ -1045,6 +1501,335 @@ export class MockReportsRepository implements IReportsRepository {
         meals,
       },
       { propertyId: reportProperty.id, orgId: caller.orgId },
+    );
+  }
+
+  async exportOwnerReportCsv(
+    input: ExportOwnerReportCsvInput,
+  ): Promise<ApiResponse<ReportCsvExportResultDto>> {
+    const wsRes = await this.getOwnerReportsWorkspace(input);
+    if (!wsRes.success) return wsRes;
+
+    const data = wsRes.data;
+    const { property, period: pInfo } = data;
+    const category = input.category;
+    let headers: string[] = [];
+    let rows: Array<Array<string | number | boolean | null | undefined>> = [];
+    let slug = "report";
+
+    if (category === "OCCUPANCY") {
+      if (data.occupancy.isRestricted) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              data.occupancy.restrictedReason ??
+              "Cannot export restricted occupancy report.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      slug = "occupancy-rooms";
+      headers = [
+        "Room No",
+        "Floor",
+        "Room Category",
+        "Sharing",
+        "Cooling",
+        "Listing Status",
+        "Total Beds",
+        "Occupied Beds",
+        "Available Beds",
+        "Held Beds",
+        "Blocked Beds",
+        "Occupancy %",
+        "Monthly Rent (INR)",
+      ];
+      rows = data.occupancy.roomRows.map((r) => [
+        r.roomNo,
+        r.floorLabel,
+        r.roomCategoryName,
+        r.sharingLabel,
+        r.coolingLabel,
+        r.listingStatus,
+        r.totalBeds,
+        r.occupiedBeds,
+        r.availableBeds,
+        r.heldBeds,
+        r.blockedBeds,
+        r.occupancyPercent,
+        r.monthlyRent,
+      ]);
+    } else if (category === "BOOKINGS_RESIDENTS") {
+      const subTab = input.bookingsSubTab ?? "bookings";
+      if (subTab === "residents") {
+        if (
+          data.bookingsResidents.isRestricted ||
+          data.bookingsResidents.residentsRestricted
+        ) {
+          return {
+            success: false,
+            error: createApiErrorDetail(403, {
+              message:
+                data.bookingsResidents.restrictedReason ??
+                "Cannot export restricted resident report.",
+            }),
+            requestId: generateRequestId("ERR"),
+          };
+        }
+        slug = "residents-snapshot";
+        headers = [
+          "Resident Reference",
+          "Full Name",
+          "Origin",
+          "Room Category",
+          "Assigned Room",
+          "Move-In Date",
+          "Expected Move-Out",
+          "Status",
+          "Source Booking",
+        ];
+        rows = data.bookingsResidents.residentRows.map((r) => [
+          r.residentReference,
+          r.fullName,
+          r.origin,
+          r.roomCategoryName,
+          r.assignedRoomNo ?? "Unassigned",
+          r.moveInDate,
+          r.expectedMoveOutDate ?? "",
+          r.residentStatus,
+          r.sourceBookingReference ?? "",
+        ]);
+      } else {
+        if (
+          data.bookingsResidents.isRestricted ||
+          data.bookingsResidents.bookingsRestricted
+        ) {
+          return {
+            success: false,
+            error: createApiErrorDetail(403, {
+              message:
+                data.bookingsResidents.restrictedReason ??
+                "Cannot export restricted bookings report.",
+            }),
+            requestId: generateRequestId("ERR"),
+          };
+        }
+        slug = "bookings";
+        headers = [
+          "Booking Reference",
+          "Guest Name",
+          "Room Category",
+          "Move-In Date",
+          "Expected Move-Out",
+          "Booking Status",
+          "Payment Status",
+          "Monthly Rent (INR)",
+          "Created Date",
+        ];
+        rows = data.bookingsResidents.bookingRows.map((b) => [
+          b.bookingReference,
+          b.guestName,
+          b.roomCategoryName,
+          b.moveInDate,
+          b.expectedMoveOutDate ?? "",
+          b.bookingStatus,
+          b.paymentStatus,
+          b.monthlyRent,
+          b.createdDate,
+        ]);
+      }
+    } else if (category === "INCOME_EXPENSES") {
+      if (data.incomeExpenses.isRestricted) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              data.incomeExpenses.restrictedReason ??
+              "Cannot export restricted financial report.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      const finSub = input.financeSubTab ?? "payments";
+      if (finSub === "expenses") {
+        slug = "expenses";
+        headers = [
+          "Expense Ref",
+          "Expense Date",
+          "Description",
+          "Category",
+          "Status",
+          "Payment Mode",
+          "Amount (INR)",
+        ];
+        rows = data.incomeExpenses.expenseRows.map((exp) => [
+          exp.expenseReference,
+          exp.expenseDate,
+          exp.description,
+          exp.categoryLabel,
+          exp.expenseStatus,
+          exp.paymentModeLabel ?? "",
+          exp.amount,
+        ]);
+      } else {
+        slug = "payments-collected";
+        headers = [
+          "Receipt Ref",
+          "Payment Date",
+          "Payer Name",
+          "Category",
+          "Payment Mode",
+          "Amount (INR)",
+          "Recorded Status",
+          "Linked Booking",
+        ];
+        rows = data.incomeExpenses.paymentRows.map((pay) => [
+          pay.paymentReference,
+          pay.paymentDate,
+          pay.payerName,
+          pay.categoryLabel,
+          pay.paymentModeLabel,
+          pay.amount,
+          pay.recordedStatus,
+          pay.bookingReference ?? "",
+        ]);
+      }
+    } else if (category === "INVENTORY") {
+      if (data.inventory.isRestricted) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              data.inventory.restrictedReason ??
+              "Cannot export restricted inventory report.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      slug = "inventory-reconciliation";
+      headers = [
+        "SKU",
+        "Item Name",
+        "Category",
+        "Unit",
+        "Current Stock",
+        "Ledger Sum",
+        "Reconciled",
+        "Reorder Level",
+        "Stock Status",
+        ...(data.inventory.hasCostAccess ? ["Unit Cost (INR)"] : []),
+      ];
+      rows = data.inventory.reconciliationRows.map((it) => [
+        it.sku,
+        it.name,
+        it.categoryLabel,
+        it.unitLabel,
+        it.currentStock,
+        it.ledgerSum,
+        it.isReconciled ? "YES" : "MISMATCH",
+        it.reorderLevel,
+        it.stockStatus,
+        ...(data.inventory.hasCostAccess ? [it.unitCost ?? ""] : []),
+      ]);
+    } else if (category === "SERVICES") {
+      if (data.services.isRestricted) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              data.services.restrictedReason ??
+              "Cannot export restricted service report.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      slug = "service-requests";
+      headers = [
+        "SR Reference",
+        "Title",
+        "Category",
+        "Priority",
+        "Status",
+        "Reported Date",
+        "Target Date",
+        "Overdue",
+        "Room",
+        "Resident Name",
+        "Assigned Staff",
+      ];
+      rows = data.services.requestRows.map((sr) => [
+        sr.requestReference,
+        sr.title,
+        sr.categoryLabel,
+        sr.priority,
+        sr.status,
+        sr.reportedDate,
+        sr.targetResolutionDate ?? "",
+        sr.isOverdue ? "YES" : "NO",
+        sr.roomNo ?? "Common area",
+        sr.residentName ?? "Property-level",
+        sr.assignedStaffName ?? "Unassigned",
+      ]);
+    } else if (category === "MEALS") {
+      if (data.meals.isRestricted) {
+        return {
+          success: false,
+          error: createApiErrorDetail(403, {
+            message:
+              data.meals.restrictedReason ??
+              "Cannot export restricted meals report.",
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      if (!data.meals.mealsServiceEnabled) {
+        return {
+          success: false,
+          error: createApiErrorDetail(422, {
+            message: `Dining catering is currently disabled for ${property.name}.`,
+          }),
+          requestId: generateRequestId("ERR"),
+        };
+      }
+      slug = "meal-attendance";
+      headers = [
+        "Attendance Ref",
+        "Date",
+        "Meal Slot",
+        "Resident Ref",
+        "Resident Name",
+        "Room",
+        "Status",
+        "Plan Linked",
+      ];
+      rows = data.meals.attendanceRows.map((att) => [
+        att.attendanceReference,
+        att.attendanceDate,
+        att.slotLabel,
+        att.residentReference,
+        att.residentName,
+        att.assignedRoomNo ?? "",
+        att.status,
+        att.isSubscribed ? "Active subscriber" : "Non-subscriber",
+      ]);
+    }
+
+    const csvContent = buildCsvContent(headers, rows);
+    const filename = buildSafeReportFilename(
+      slug,
+      property.code,
+      pInfo.fromDate,
+      pInfo.toDate,
+    );
+
+    return buildSuccess(
+      {
+        filename,
+        csvContent,
+        rowCount: rows.length,
+      },
+      { propertyId: property.id },
     );
   }
 }

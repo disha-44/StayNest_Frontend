@@ -40,6 +40,7 @@ import {
 } from "@/mock/repositories/renewal-helpers";
 import {
   executeWithStoreRollback,
+  generateOrgScopedRef,
   snapshotArrayStore,
   TenantIdempotencyCache,
 } from "@/mock/repositories/repository-utils";
@@ -516,15 +517,14 @@ function datesOverlap(
   return startA < effectiveEndB && startB < effectiveEndA;
 }
 
-function generateResidentRef(): string {
-  const existingNums = runtimeResidents
-    .map((r) => {
-      const match = r.residentReference.match(/RES-\d{4}-(\d+)/);
-      return match ? Number(match[1]) : 1000;
-    })
-    .filter((n) => !Number.isNaN(n));
-  const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1007;
-  return `RES-2026-${nextNum}`;
+function generateResidentRef(orgId: string): string {
+  return generateOrgScopedRef({
+    existingRefs: runtimeResidents
+      .filter((r) => r.orgId === orgId)
+      .map((r) => r.residentReference),
+    prefix: "RES",
+    startAt: 1007,
+  });
 }
 
 function isResidentHoldingBed(status: OwnerResidentStatus): boolean {
@@ -1187,7 +1187,7 @@ export class MockResidentRepository implements IResidentRepository {
     const nowIso = new Date().toISOString();
     const newResident: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
-      residentReference: generateResidentRef(),
+      residentReference: generateResidentRef(caller.orgId),
       orgId: caller.orgId,
       origin: "BOOKING",
       propertyId: property.id,
@@ -1699,7 +1699,7 @@ export class MockResidentRepository implements IResidentRepository {
     const nowIso = new Date().toISOString();
     const created: OwnerResidentDto = {
       id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
-      residentReference: generateResidentRef(),
+      residentReference: generateResidentRef(caller.orgId),
       orgId: caller.orgId,
       origin: "MANUAL",
       propertyId: property.id,
@@ -3779,7 +3779,7 @@ export class MockResidentRepository implements IResidentRepository {
         () => {
           const newResident: OwnerResidentDto = {
             id: `res_${Date.now().toString(36)}_${runtimeResidents.length + 1}`,
-            residentReference: generateResidentRef(),
+            residentReference: generateResidentRef(caller.orgId),
             orgId: caller.orgId,
             origin: "BOOKING",
             propertyId: property.id,

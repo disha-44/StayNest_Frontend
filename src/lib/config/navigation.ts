@@ -1,4 +1,4 @@
-import type { PermissionCode } from "@/types/common";
+import type { PermissionCode, RoleCode } from "@/types/common";
 
 export type NavIconName =
   | "home"
@@ -35,6 +35,8 @@ export interface PortalNavItem {
   href: string;
   icon: NavIconName;
   requiredPermission?: PermissionCode;
+  requiredAnyPermissions?: PermissionCode[];
+  requiredRoles?: RoleCode[];
   isBottomNav?: boolean;
 }
 
@@ -121,6 +123,7 @@ export const OWNER_NAV_ITEMS: PortalNavItem[] = [
     label: "Meals & Dining",
     href: "/admin/meals",
     icon: "utensils",
+    requiredAnyPermissions: ["property.manage", "stay.checkin"],
   },
   {
     id: "reports",
@@ -133,10 +136,10 @@ export const OWNER_NAV_ITEMS: PortalNavItem[] = [
   {
     id: "settings",
     group: "Configuration",
-    label: "Property Settings",
+    label: "Settings & Configuration",
     href: "/admin/settings",
     icon: "settings",
-    requiredPermission: "property.manage",
+    requiredAnyPermissions: ["property.manage", "org.manage"],
   },
   {
     id: "masters",
@@ -144,7 +147,8 @@ export const OWNER_NAV_ITEMS: PortalNavItem[] = [
     label: "Dynamic Masters",
     href: "/admin/masters",
     icon: "sliders",
-    requiredPermission: "property.manage",
+    requiredPermission: "org.manage",
+    requiredRoles: ["ORG_OWNER", "ORG_ADMIN"],
   },
   {
     id: "website",
@@ -234,8 +238,9 @@ export const STAFF_NAV_ITEMS: PortalNavItem[] = [
     group: "Operations",
     label: "Assigned tasks",
     shortLabel: "Tasks",
-    href: "/staff#tasks",
+    href: "/staff?section=tasks",
     icon: "sparkles",
+    requiredAnyPermissions: ["workorder.assign", "stay.checkin", "booking.create"],
     isBottomNav: true,
   },
   {
@@ -243,8 +248,10 @@ export const STAFF_NAV_ITEMS: PortalNavItem[] = [
     group: "Operations",
     label: "Service queue",
     shortLabel: "Queue",
-    href: "/staff#queue",
+    href: "/staff?section=services",
     icon: "wrench",
+    requiredPermission: "workorder.assign",
+    requiredRoles: ["RECEPTIONIST", "HOUSEKEEPING", "SECURITY"],
     isBottomNav: true,
   },
   {
@@ -252,22 +259,45 @@ export const STAFF_NAV_ITEMS: PortalNavItem[] = [
     group: "Operations",
     label: "Stock issues",
     shortLabel: "Stock",
-    href: "/staff#stock",
+    href: "/staff?section=stock",
     icon: "package",
+    requiredPermission: "stock.issue",
+    requiredRoles: ["STOREKEEPER", "HOUSEKEEPING", "KITCHEN_STAFF"],
     isBottomNav: true,
+  },
+  {
+    id: "meals",
+    group: "Operations",
+    label: "Kitchen & meals",
+    shortLabel: "Meals",
+    href: "/staff?section=meals",
+    icon: "utensils",
+    requiredRoles: ["KITCHEN_STAFF"],
+  },
+  {
+    id: "finance",
+    group: "Operations",
+    label: "Accounts & billing",
+    shortLabel: "Accounts",
+    href: "/staff?section=finance",
+    icon: "wallet",
+    requiredAnyPermissions: ["invoice.issue", "payment.record"],
+    requiredRoles: ["ACCOUNTANT", "RECEPTIONIST"],
   },
   {
     id: "gate",
     group: "Operations",
     label: "Gate register",
-    href: "/staff#gate",
+    href: "/staff?section=gate",
     icon: "shield",
+    requiredPermission: "workorder.assign",
+    requiredRoles: ["SECURITY"],
   },
   {
     id: "profile",
     group: "Account",
     label: "My profile",
-    href: "/staff#profile",
+    href: "/staff?section=profile",
     icon: "user",
   },
 ];
@@ -288,8 +318,28 @@ export const PLATFORM_ADMIN_NAV_ITEMS: PortalNavItem[] = [
 export function filterNavByPermissions(
   items: PortalNavItem[],
   userPermissions: PermissionCode[],
+  userRole?: RoleCode,
 ): PortalNavItem[] {
-  return items.filter(
-    (item) => !item.requiredPermission || userPermissions.includes(item.requiredPermission),
-  );
+  return items.filter((item) => {
+    if (
+      item.requiredRoles &&
+      userRole &&
+      !item.requiredRoles.includes(userRole)
+    ) {
+      return false;
+    }
+    if (
+      item.requiredPermission &&
+      !userPermissions.includes(item.requiredPermission)
+    ) {
+      return false;
+    }
+    if (
+      item.requiredAnyPermissions &&
+      !item.requiredAnyPermissions.some((p) => userPermissions.includes(p))
+    ) {
+      return false;
+    }
+    return true;
+  });
 }

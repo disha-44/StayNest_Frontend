@@ -9,6 +9,7 @@ import {
 import { emailSchema, indianPhoneSchema } from "@/lib/validations/common";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
 import {
+  ensureCmsHomepageForOrg,
   getCmsHomepageForOrg,
   hydrateRuntimeStore,
   persistRuntimeCms,
@@ -168,18 +169,11 @@ function appendCmsAudit(
   }
 }
 
-function ensureOrgPropertyCmsRecord(
+function buildInitialPropertyCmsRecord(
   orgId: string,
   property: PropertySummaryDto,
   actorLabel: string,
 ): CmsPropertyContentRecordDto {
-  const existing = runtimeCmsProperties.find(
-    (c) => c.orgId === orgId && c.propertyId === property.id,
-  );
-  if (existing) {
-    return existing;
-  }
-
   const settings = runtimePropertySettings.find(
     (s) => s.orgId === orgId && s.propertyId === property.id,
   );
@@ -232,7 +226,7 @@ function ensureOrgPropertyCmsRecord(
   const accommodationLabel = ACCOMMODATION_LABELS[accommodationType];
   const nowIso = new Date().toISOString();
 
-  const created: CmsPropertyContentRecordDto = {
+  return {
     orgId,
     propertyId: property.id,
     propertyCode: property.code,
@@ -292,7 +286,35 @@ function ensureOrgPropertyCmsRecord(
     lastSavedAtIso: nowIso,
     updatedBy: actorLabel,
   };
+}
 
+function resolveOrgPropertyCmsRecord(
+  orgId: string,
+  property: PropertySummaryDto,
+  actorLabel: string,
+): CmsPropertyContentRecordDto {
+  const existing = runtimeCmsProperties.find(
+    (c) => c.orgId === orgId && c.propertyId === property.id,
+  );
+  if (existing) {
+    return cloneData(existing);
+  }
+  return buildInitialPropertyCmsRecord(orgId, property, actorLabel);
+}
+
+function ensureOrgPropertyCmsRecord(
+  orgId: string,
+  property: PropertySummaryDto,
+  actorLabel: string,
+): CmsPropertyContentRecordDto {
+  const existing = runtimeCmsProperties.find(
+    (c) => c.orgId === orgId && c.propertyId === property.id,
+  );
+  if (existing) {
+    return existing;
+  }
+
+  const created = buildInitialPropertyCmsRecord(orgId, property, actorLabel);
   runtimeCmsProperties.push(created);
   return created;
 }
@@ -388,7 +410,7 @@ function buildWorkspaceSnapshot(
   property: PropertySummaryDto,
 ): OwnerCmsWorkspaceDto {
   hydrateRuntimeStore();
-  const propertyCms = ensureOrgPropertyCmsRecord(
+  const propertyCms = resolveOrgPropertyCmsRecord(
     caller.orgId,
     property,
     caller.actorLabel,
@@ -549,7 +571,7 @@ export class MockCmsRepository implements ICmsRepository {
           snapshotArrayStore(runtimeCmsAuditLog),
         ],
         () => {
-          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
+          const homepageRecord = ensureCmsHomepageForOrg(caller.orgId);
 
           homepageRecord.draft = cloneData(homepage);
           if (input.seoMetaTitle !== undefined) {
@@ -783,7 +805,7 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please fix highlighted room category fields.", fieldErrors);
     }
 
-    const existingRecordCheck = ensureOrgPropertyCmsRecord(
+    const existingRecordCheck = resolveOrgPropertyCmsRecord(
       caller.orgId,
       property,
       caller.actorLabel,
@@ -929,7 +951,7 @@ export class MockCmsRepository implements ICmsRepository {
       return buildError(422, "Please fix gallery image details.", fieldErrors);
     }
 
-    const preCheckRecord = ensureOrgPropertyCmsRecord(
+    const preCheckRecord = resolveOrgPropertyCmsRecord(
       caller.orgId,
       property,
       caller.actorLabel,
@@ -1161,7 +1183,7 @@ export class MockCmsRepository implements ICmsRepository {
       }
     }
 
-    const preRecord = ensureOrgPropertyCmsRecord(
+    const preRecord = resolveOrgPropertyCmsRecord(
       caller.orgId,
       property,
       caller.actorLabel,
@@ -1264,7 +1286,7 @@ export class MockCmsRepository implements ICmsRepository {
       }
     }
 
-    const preRecord = ensureOrgPropertyCmsRecord(
+    const preRecord = resolveOrgPropertyCmsRecord(
       caller.orgId,
       property,
       caller.actorLabel,
@@ -1606,7 +1628,7 @@ export class MockCmsRepository implements ICmsRepository {
       );
     }
 
-    const preRecord = ensureOrgPropertyCmsRecord(
+    const preRecord = resolveOrgPropertyCmsRecord(
       caller.orgId,
       property,
       caller.actorLabel,
@@ -1641,7 +1663,7 @@ export class MockCmsRepository implements ICmsRepository {
             property,
             caller.actorLabel,
           );
-          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
+          const homepageRecord = ensureCmsHomepageForOrg(caller.orgId);
 
           if (scope === "HOMEPAGE" || scope === "ALL") {
             homepageRecord.published = cloneData(homepageRecord.draft);
@@ -1799,7 +1821,7 @@ export class MockCmsRepository implements ICmsRepository {
             property,
             caller.actorLabel,
           );
-          const homepageRecord = getCmsHomepageForOrg(caller.orgId);
+          const homepageRecord = ensureCmsHomepageForOrg(caller.orgId);
 
           if (scope === "HOMEPAGE" || scope === "ALL") {
             homepageRecord.draft = cloneData(homepageRecord.published);

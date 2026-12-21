@@ -11,6 +11,7 @@ import {
 import type { IStaffRepository } from "@/mock/repositories/interfaces";
 import {
   executeWithStoreRollback,
+  generateOrgScopedRef,
   listOrgScopedMasters,
   snapshotArrayStore,
   TenantIdempotencyCache,
@@ -59,30 +60,28 @@ function getActiveStaffRoleMasters(orgId: string): DynamicMasterOptionDto[] {
 }
 
 function generateStaffReference(orgId: string, propertyId: string): string {
-  const orgStaff = runtimeStaff.filter((s) => s.orgId === orgId);
-  const existingNums = orgStaff
-    .map((s) => {
-      const match = s.staffReference.match(/STF-\d{4}-(\d+)/);
-      return match ? Number(match[1]) : 1000;
-    })
-    .filter((n) => !Number.isNaN(n));
+  const orgRefs = new Set(
+    runtimeStaff
+      .filter((s) => s.orgId === orgId)
+      .map((s) => s.staffReference),
+  );
+  const propRefs = runtimeStaff
+    .filter((s) => s.orgId === orgId && s.propertyId === propertyId)
+    .map((s) => s.staffReference);
 
-  let candidate = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1006;
-  if (propertyId === "prop_saltlake_01" && candidate > 1999) {
-    const slkNums = orgStaff
-      .filter((s) => s.propertyId === "prop_saltlake_01")
-      .map((s) => {
-        const match = s.staffReference.match(/STF-\d{4}-(\d+)/);
-        return match ? Number(match[1]) : 1000;
-      })
-      .filter((n) => !Number.isNaN(n));
-    candidate = slkNums.length > 0 ? Math.max(...slkNums) + 1 : 1006;
-  }
-
-  let ref = `STF-2026-${candidate}`;
-  while (runtimeStaff.some((s) => s.staffReference === ref)) {
-    candidate += 1;
-    ref = `STF-2026-${candidate}`;
+  let ref = generateOrgScopedRef({
+    existingRefs: propRefs,
+    prefix: "STF",
+    startAt: 1006,
+  });
+  // Guarantee org-wide uniqueness even if another property shares a numeric band
+  let guard = 0;
+  while (orgRefs.has(ref) && guard < 10000) {
+    const match = ref.match(/STF-(\d{4})-(\d+)/);
+    const yr = match ? Number(match[1]) : 2026;
+    const nextNum = (match ? Number(match[2]) : 1006) + 1;
+    ref = `STF-${yr}-${String(nextNum).padStart(4, "0")}`;
+    guard += 1;
   }
   return ref;
 }

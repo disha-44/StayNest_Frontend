@@ -149,7 +149,7 @@ export function OwnerLayoutClient({ children }: { children: React.ReactNode }) {
   }, [session, properties, activePropertyId]);
 
   const navItems = session
-    ? filterNavByPermissions(OWNER_NAV_ITEMS, session.permissions)
+    ? filterNavByPermissions(OWNER_NAV_ITEMS, session.permissions, session.role)
     : OWNER_NAV_ITEMS;
 
   return (

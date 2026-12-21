@@ -79,7 +79,7 @@ export const OPERATIONAL_STAFF_PORTAL_ROLES: ReadonlySet<RoleCode> = new Set([
   "SECURITY",
 ]);
 
-const OWNER_OR_STAFF_ROLES: ReadonlySet<RoleCode> = new Set([
+export const OWNER_OR_STAFF_ROLES: ReadonlySet<RoleCode> = new Set([
   ...OWNER_ADMIN_PORTAL_ROLES,
   ...OPERATIONAL_STAFF_PORTAL_ROLES,
 ]);
@@ -114,9 +114,10 @@ export const ADMIN_SECTION_REQUIRED_PERMISSION: Readonly<
   staff: "staff.manage",
   services: "workorder.assign",
   inventory: "stock.issue",
+  meals: "stay.checkin",
   reports: "report.export",
   settings: "property.manage",
-  masters: "property.manage",
+  masters: "org.manage",
   website: "cms.publish",
 };
 
@@ -132,6 +133,222 @@ export function resolveAdminRouteRequiredPermission(
   const firstSegment = rest.split("/")[0] ?? "";
   if (!firstSegment) return undefined;
   return ADMIN_SECTION_REQUIRED_PERMISSION[firstSegment];
+}
+
+function checkAdminRouteAuthorization(
+  caller: VerifiedCallerContext,
+  pathname?: string,
+): { ok: true; requiredPermission?: PermissionCode } | { ok: false; status: 403; message: string } {
+  if (!pathname) return { ok: true };
+  const cleaned = pathname.split("?")[0]?.split("#")[0]?.replace(/\/+$/, "") ?? "";
+  if (!cleaned.startsWith("/admin/")) {
+    return { ok: true };
+  }
+  const firstSegment = cleaned.slice("/admin/".length).split("/")[0] ?? "";
+  if (!firstSegment) return { ok: true };
+
+  if (firstSegment === "meals") {
+    const allowed =
+      hasCallerPermission(caller, "property.manage") ||
+      hasCallerPermission(caller, "stay.checkin");
+    if (!allowed) {
+      return {
+        ok: false,
+        status: 403,
+        message:
+          'Access denied: Meals & Dining requires "property.manage" or "stay.checkin" permission.',
+      };
+    }
+    return {
+      ok: true,
+      requiredPermission: hasCallerPermission(caller, "property.manage")
+        ? "property.manage"
+        : "stay.checkin",
+    };
+  }
+
+  if (firstSegment === "masters") {
+    const isOrgAdminRole = caller.role === "ORG_OWNER" || caller.role === "ORG_ADMIN";
+    if (!isOrgAdminRole || !hasCallerPermission(caller, "org.manage")) {
+      return {
+        ok: false,
+        status: 403,
+        message:
+          'Access denied: Organization Dynamic Masters require Owner/Org Admin authority with "org.manage" permission.',
+      };
+    }
+    return { ok: true, requiredPermission: "org.manage" };
+  }
+
+  if (firstSegment === "settings") {
+    const canProp = hasCallerPermission(caller, "property.manage");
+    const canOrg =
+      (caller.role === "ORG_OWNER" || caller.role === "ORG_ADMIN") &&
+      hasCallerPermission(caller, "org.manage");
+    if (!canProp && !canOrg) {
+      return {
+        ok: false,
+        status: 403,
+        message:
+          'Access denied: Settings & Configuration require "property.manage" or organization "org.manage" permission.',
+      };
+    }
+    return {
+      ok: true,
+      requiredPermission: canProp ? "property.manage" : "org.manage",
+    };
+  }
+
+  const routePermission = ADMIN_SECTION_REQUIRED_PERMISSION[firstSegment];
+  if (routePermission && !hasCallerPermission(caller, routePermission)) {
+    return {
+      ok: false,
+      status: 403,
+      message: `Access denied: your account lacks "${routePermission}" permission for this section.`,
+    };
+  }
+  return { ok: true, requiredPermission: routePermission };
+}
+
+function checkStaffRouteAuthorization(
+  caller: VerifiedCallerContext,
+  pathname?: string,
+): { ok: true; requiredPermission?: PermissionCode } | { ok: false; status: 403; message: string } {
+  if (!pathname) return { ok: true };
+  const [rawPath, rawQuery = ""] = pathname.split("#")[0]?.split("?") ?? [""];
+  const cleanedPath = rawPath.replace(/\/+$/, "");
+  const querySection = new URLSearchParams(rawQuery).get("section")?.trim().toLowerCase() ?? "";
+  let section = querySection;
+  if (cleanedPath.startsWith("/staff/")) {
+    section = cleanedPath.slice("/staff/".length).split("/")[0]?.toLowerCase() ?? "";
+  }
+  if (!section || section === "shift" || section === "profile") {
+    return { ok: true };
+  }
+
+  if (section === "tasks") {
+    const ok =
+      hasCallerPermission(caller, "workorder.assign") ||
+      hasCallerPermission(caller, "stay.checkin") ||
+      hasCallerPermission(caller, "booking.create");
+    return ok
+      ? { ok: true }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Staff assigned tasks require "workorder.assign", "stay.checkin", or "booking.create" permission.',
+        };
+  }
+
+  if (section === "services") {
+    const ok =
+      ["RECEPTIONIST", "HOUSEKEEPING", "SECURITY"].includes(caller.role) &&
+      hasCallerPermission(caller, "workorder.assign");
+    return ok
+      ? { ok: true, requiredPermission: "workorder.assign" }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Service queue requires operational service role and "workorder.assign" permission.',
+        };
+  }
+
+  if (section === "stock" || section === "inventory") {
+    const ok =
+      ["STOREKEEPER", "HOUSEKEEPING", "KITCHEN_STAFF"].includes(caller.role) &&
+      hasCallerPermission(caller, "stock.issue");
+    return ok
+      ? { ok: true, requiredPermission: "stock.issue" }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Stock issues require Storekeeper/Housekeeping/Kitchen role and "stock.issue" permission.',
+        };
+  }
+
+  if (section === "meals" || section === "kitchen") {
+    const ok = caller.role === "KITCHEN_STAFF";
+    return ok
+      ? { ok: true }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            "Access denied: Kitchen & meals operations are restricted to Kitchen Staff accounts.",
+        };
+  }
+
+  if (section === "finance") {
+    const ok =
+      ["ACCOUNTANT", "RECEPTIONIST"].includes(caller.role) &&
+      (hasCallerPermission(caller, "invoice.issue") ||
+        hasCallerPermission(caller, "payment.record"));
+    return ok
+      ? {
+          ok: true,
+          requiredPermission: hasCallerPermission(caller, "invoice.issue")
+            ? "invoice.issue"
+            : "payment.record",
+        }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Accounts & billing require Accountant/Receptionist role with "invoice.issue" or "payment.record" permission.',
+        };
+  }
+
+  if (section === "bookings") {
+    const ok =
+      caller.role === "RECEPTIONIST" &&
+      hasCallerPermission(caller, "booking.create");
+    return ok
+      ? { ok: true, requiredPermission: "booking.create" }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Front-desk booking operations require Receptionist role with "booking.create" permission.',
+        };
+  }
+
+  if (section === "residents") {
+    const ok =
+      caller.role === "RECEPTIONIST" &&
+      hasCallerPermission(caller, "stay.checkin");
+    return ok
+      ? { ok: true, requiredPermission: "stay.checkin" }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Resident check-in operations require Receptionist role with "stay.checkin" permission.',
+        };
+  }
+
+  if (section === "gate") {
+    const ok =
+      caller.role === "SECURITY" &&
+      hasCallerPermission(caller, "workorder.assign");
+    return ok
+      ? { ok: true, requiredPermission: "workorder.assign" }
+      : {
+          ok: false,
+          status: 403,
+          message:
+            'Access denied: Gate register is restricted to Security accounts with "workorder.assign" permission.',
+        };
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    message:
+      "Access denied: this route or organization administration section is unavailable in Staff Portal.",
+  };
 }
 
 function computeInitials(name: string): string {
@@ -275,11 +492,11 @@ export function resolveCallerContext(): TenantContextResult<VerifiedCallerContex
       };
     }
 
-    if (state.orgId && membership.orgId !== state.orgId) {
+    if (!state.orgId || membership.orgId !== state.orgId) {
       return {
         ok: false,
         status: 403,
-        message: "Session organization context does not match membership organization.",
+        message: "Session organization context could not be matched to membership organization.",
       };
     }
 
@@ -319,6 +536,21 @@ export function resolveCallerContext(): TenantContextResult<VerifiedCallerContex
       membership.propertyScopeMode,
       membership.assignedPropertyIds,
     );
+    if (
+      state.activePropertyId &&
+      !permittedPropertyIds.includes(state.activePropertyId)
+    ) {
+      const targetProp = runtimeProperties.find(
+        (p) => p.id === state.activePropertyId,
+      );
+      if (targetProp && targetProp.orgId !== org.id) {
+        return {
+          ok: false,
+          status: 403,
+          message: "Session active property belongs to a different organization.",
+        };
+      }
+    }
     const activePropertyId =
       state.activePropertyId && permittedPropertyIds.includes(state.activePropertyId)
         ? state.activePropertyId
@@ -381,15 +613,18 @@ export function resolveCallerContext(): TenantContextResult<VerifiedCallerContex
     };
   }
 
-  if (resident.residentStatus === "CANCELLED") {
+  if (
+    resident.residentStatus === "CANCELLED" ||
+    resident.residentStatus === "INACTIVE"
+  ) {
     return {
       ok: false,
       status: 403,
-      message: "Resident portal access is unavailable for cancelled bookings.",
+      message: `Resident portal access is unavailable for ${resident.residentStatus.toLowerCase()} accounts.`,
     };
   }
 
-  if (state.orgId && resident.orgId !== state.orgId) {
+  if (!state.orgId || resident.orgId !== state.orgId) {
     return {
       ok: false,
       status: 403,
@@ -795,13 +1030,9 @@ export function authorizePortalAccess(
       };
     }
 
-    const routePermission = resolveAdminRouteRequiredPermission(options?.pathname);
-    if (routePermission && !hasCallerPermission(caller, routePermission)) {
-      return {
-        ok: false,
-        status: 403,
-        message: `Access denied: your account lacks "${routePermission}" permission for this section.`,
-      };
+    const routeCheck = checkAdminRouteAuthorization(caller, options?.pathname);
+    if (!routeCheck.ok) {
+      return routeCheck;
     }
 
     if (options?.propertyId) {
@@ -811,7 +1042,7 @@ export function authorizePortalAccess(
 
     return {
       ok: true,
-      data: { caller, requiredPermission: routePermission },
+      data: { caller, requiredPermission: routeCheck.requiredPermission },
     };
   }
 
@@ -853,12 +1084,17 @@ export function authorizePortalAccess(
     };
   }
 
+  const staffRouteCheck = checkStaffRouteAuthorization(caller, options?.pathname);
+  if (!staffRouteCheck.ok) {
+    return staffRouteCheck;
+  }
+
   if (options?.propertyId) {
     const propCheck = assertPropertyAccess(caller, options.propertyId);
     if (!propCheck.ok) return propCheck;
   }
 
-  return { ok: true, data: { caller } };
+  return { ok: true, data: { caller, requiredPermission: staffRouteCheck.requiredPermission } };
 }
 
 export function toUserSessionDto(ctx: VerifiedCallerContext): UserSessionDto {

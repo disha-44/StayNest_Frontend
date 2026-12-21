@@ -123,7 +123,8 @@ export class MockPublicContentRepository implements IPublicContentRepository {
   async submitContactMessage(
     payload: PublicContactSubmissionDto,
   ): Promise<ApiResponse<PublicContactReceiptDto>> {
-    const dedupeKey = payload.idempotencyKey?.trim();
+    const rawKey = payload.idempotencyKey?.trim();
+    const dedupeKey = rawKey ? `public-contact::${rawKey}` : undefined;
     if (dedupeKey) {
       const existing = CONTACT_IDEMPOTENCY_STORE.get(dedupeKey);
       if (existing) {
@@ -287,7 +288,6 @@ export class MockPublicContentRepository implements IPublicContentRepository {
           propertySlug: prop.slug,
           propertyName: displayName,
           locality,
-          mealPlanMode: seedMeal?.mealPlanMode ?? "In-House Dining Plan",
           mealPolicyNote:
             cfg?.mealPolicyNote ||
             seedMeal?.mealPolicyNote ||
@@ -378,7 +378,8 @@ export class MockPublicContentRepository implements IPublicContentRepository {
   async submitOwnerLead(
     payload: PublicOwnerLeadSubmissionDto,
   ): Promise<ApiResponse<PublicOwnerLeadReceiptDto>> {
-    const dedupeKey = payload.idempotencyKey?.trim();
+    const rawKey = payload.idempotencyKey?.trim();
+    const dedupeKey = rawKey ? `public-owner-lead::${rawKey}` : undefined;
     if (dedupeKey) {
       const existing = OWNER_LEAD_IDEMPOTENCY_STORE.get(dedupeKey);
       if (existing) {

@@ -88,6 +88,7 @@ function SettingsWorkspaceContent() {
 
   const [activeTab, setActiveTab] =
     React.useState<SettingsCategoryKey>("PROPERTY");
+  const [tabRestrictedError, setTabRestrictedError] = React.useState<string | null>(null);
   const [data, setData] = React.useState<OwnerSettingsWorkspaceDto | null>(
     null,
   );
@@ -105,6 +106,7 @@ function SettingsWorkspaceContent() {
       if (!selectedPropertyId) return;
       setIsLoading(true);
       setLoadError(null);
+      setTabRestrictedError(null);
       try {
         const [wsRes, sesRes] = await Promise.all([
           settingsService.getOwnerSettingsWorkspace(selectedPropertyId),
@@ -115,7 +117,55 @@ function SettingsWorkspaceContent() {
           setLoadError(wsRes.error.message);
           return;
         }
-        if (wsRes.data) setData(wsRes.data);
+        if (wsRes.data) {
+          setData(wsRes.data);
+          const allowProp = Boolean(
+            wsRes.data.canManagePropertySettings ?? wsRes.data.propertySettings,
+          );
+          const allowOrg = Boolean(
+            wsRes.data.canManageOrgSettings ?? wsRes.data.generalPreferences,
+          );
+          const urlTab =
+            typeof window !== "undefined"
+              ? new URLSearchParams(window.location.search)
+                  .get("tab")
+                  ?.trim()
+                  .toUpperCase()
+              : undefined;
+
+          if (
+            (urlTab === "PROPERTY" || urlTab === "OPERATIONAL") &&
+            !allowProp
+          ) {
+            setTabRestrictedError(
+              wsRes.data.propertySettingsRestrictedReason ??
+                'Access denied (403): Property settings require "property.manage" permission.',
+            );
+          } else if (
+            (urlTab === "GENERAL" ||
+              urlTab === "MASTERS" ||
+              urlTab === "NOTIFICATIONS") &&
+            !allowOrg
+          ) {
+            setTabRestrictedError(
+              wsRes.data.orgSettingsRestrictedReason ??
+                'Access denied (403): Organization settings require "org.manage" permission and Owner/Org Admin role.',
+            );
+          } else if (
+            urlTab === "PROPERTY" ||
+            urlTab === "GENERAL" ||
+            urlTab === "OPERATIONAL" ||
+            urlTab === "MASTERS" ||
+            urlTab === "NOTIFICATIONS" ||
+            urlTab === "ACCOUNT"
+          ) {
+            setActiveTab(urlTab);
+          } else if (!allowProp && allowOrg) {
+            setActiveTab("GENERAL");
+          } else if (!allowProp && !allowOrg) {
+            setActiveTab("ACCOUNT");
+          }
+        }
         if (sesRes.success && sesRes.data) setSession(sesRes.data);
       } catch {
         if (!cancelled) {
@@ -151,7 +201,7 @@ function SettingsWorkspaceContent() {
             {activeProperty ? (
               <Badge variant="lilac">
                 <Building2 className="mr-1 h-3 w-3" />
-                {data?.propertySettings.name ?? activeProperty.name} (
+                {data?.propertySettings?.name ?? activeProperty.name} (
                 {activeProperty.code})
               </Badge>
             ) : null}
@@ -175,6 +225,11 @@ function SettingsWorkspaceContent() {
           message={loadError}
           onRetry={() => setReloadToken((n) => n + 1)}
         />
+      ) : tabRestrictedError ? (
+        <ErrorState
+          title="Access Denied (403)"
+          message={tabRestrictedError}
+        />
       ) : isLoading && !data ? (
         <div className="grid gap-4 md:grid-cols-2">
           <CardSkeleton />
@@ -182,94 +237,128 @@ function SettingsWorkspaceContent() {
         </div>
       ) : data ? (
         <>
-          <Tabs
-            value={activeTab}
-            onValueChange={(v) => setActiveTab(v as SettingsCategoryKey)}
-            className="space-y-5"
-          >
-            <TabsList className="flex flex-wrap">
-              <TabsTrigger value="PROPERTY">Property Settings</TabsTrigger>
-              <TabsTrigger value="GENERAL">General Preferences</TabsTrigger>
-              <TabsTrigger value="OPERATIONAL">
-                Operational Settings
-              </TabsTrigger>
-              <TabsTrigger value="MASTERS">Dynamic Masters</TabsTrigger>
-              <TabsTrigger value="NOTIFICATIONS">
-                Notification Preferences
-              </TabsTrigger>
-              <TabsTrigger value="ACCOUNT">
-                Account &amp; Security
-              </TabsTrigger>
-            </TabsList>
+          {(() => {
+            const allowProp = Boolean(
+              (data.canManagePropertySettings ?? true) &&
+                data.propertySettings &&
+                data.operationalSettings,
+            );
+            const allowOrg = Boolean(
+              (data.canManageOrgSettings ?? true) &&
+                data.generalPreferences &&
+                data.notificationPreferences,
+            );
+            return (
+              <Tabs
+                value={activeTab}
+                onValueChange={(v) => setActiveTab(v as SettingsCategoryKey)}
+                className="space-y-5"
+              >
+                <TabsList className="flex flex-wrap">
+                  {allowProp ? (
+                    <TabsTrigger value="PROPERTY">Property Settings</TabsTrigger>
+                  ) : null}
+                  {allowOrg ? (
+                    <TabsTrigger value="GENERAL">General Preferences</TabsTrigger>
+                  ) : null}
+                  {allowProp ? (
+                    <TabsTrigger value="OPERATIONAL">
+                      Operational Settings
+                    </TabsTrigger>
+                  ) : null}
+                  {allowOrg ? (
+                    <TabsTrigger value="MASTERS">Dynamic Masters</TabsTrigger>
+                  ) : null}
+                  {allowOrg ? (
+                    <TabsTrigger value="NOTIFICATIONS">
+                      Notification Preferences
+                    </TabsTrigger>
+                  ) : null}
+                  <TabsTrigger value="ACCOUNT">
+                    Account &amp; Security
+                  </TabsTrigger>
+                </TabsList>
 
-            <TabsContent value="PROPERTY">
-              <PropertySettingsSection
-                key={`${data.propertySettings.propertyId}_${data.propertySettings.updatedAtIso}`}
-                settings={data.propertySettings}
-                onSaved={(updated) =>
-                  handleSavedSuccess(
-                    "Property Settings Saved",
-                    `Updated configuration for ${updated.name} (${updated.propertyCode}).`,
-                  )
-                }
-              />
-            </TabsContent>
+                {allowProp && data.propertySettings ? (
+                  <TabsContent value="PROPERTY">
+                    <PropertySettingsSection
+                      key={`${data.propertySettings.propertyId}_${data.propertySettings.updatedAtIso}`}
+                      settings={data.propertySettings}
+                      onSaved={(updated) =>
+                        handleSavedSuccess(
+                          "Property Settings Saved",
+                          `Updated configuration for ${updated.name} (${updated.propertyCode}).`,
+                        )
+                      }
+                    />
+                  </TabsContent>
+                ) : null}
 
-            <TabsContent value="GENERAL">
-              <GeneralPreferencesSection
-                key={data.generalPreferences.updatedAtIso}
-                prefs={data.generalPreferences}
-                onSaved={() =>
-                  handleSavedSuccess(
-                    "General Preferences Saved",
-                    "Updated org display and default reporting preferences (stored ledger amounts unchanged).",
-                  )
-                }
-              />
-            </TabsContent>
+                {allowOrg && data.generalPreferences ? (
+                  <TabsContent value="GENERAL">
+                    <GeneralPreferencesSection
+                      key={data.generalPreferences.updatedAtIso}
+                      prefs={data.generalPreferences}
+                      onSaved={() =>
+                        handleSavedSuccess(
+                          "General Preferences Saved",
+                          "Updated org display and default reporting preferences (stored ledger amounts unchanged).",
+                        )
+                      }
+                    />
+                  </TabsContent>
+                ) : null}
 
-            <TabsContent value="OPERATIONAL">
-              <OperationalSettingsSection
-                key={`${data.operationalSettings.propertyId}_${data.operationalSettings.updatedAtIso}`}
-                propertyName={data.propertySettings.name}
-                propertyCode={data.propertySettings.propertyCode}
-                settings={data.operationalSettings}
-                onSaved={(updated) =>
-                  handleSavedSuccess(
-                    "Operational Settings Saved",
-                    `Synced defaults & meal service (${updated.mealsServiceEnabled ? "Active" : "Disabled"}) for ${data.propertySettings.name}.`,
-                  )
-                }
-              />
-            </TabsContent>
+                {allowProp && data.propertySettings && data.operationalSettings ? (
+                  <TabsContent value="OPERATIONAL">
+                    <OperationalSettingsSection
+                      key={`${data.operationalSettings.propertyId}_${data.operationalSettings.updatedAtIso}`}
+                      propertyName={data.propertySettings.name}
+                      propertyCode={data.propertySettings.propertyCode}
+                      settings={data.operationalSettings}
+                      onSaved={(updated) =>
+                        handleSavedSuccess(
+                          "Operational Settings Saved",
+                          `Synced defaults & meal service (${updated.mealsServiceEnabled ? "Active" : "Disabled"}) for ${data.propertySettings?.name ?? activeProperty?.name ?? "property"}.`,
+                        )
+                      }
+                    />
+                  </TabsContent>
+                ) : null}
 
-            <TabsContent value="MASTERS">
-              <DynamicMastersSection
-                masters={data.masters}
-                onChanged={(title, desc) => handleSavedSuccess(title, desc)}
-              />
-            </TabsContent>
+                {allowOrg ? (
+                  <TabsContent value="MASTERS">
+                    <DynamicMastersSection
+                      masters={data.masters}
+                      onChanged={(title, desc) => handleSavedSuccess(title, desc)}
+                    />
+                  </TabsContent>
+                ) : null}
 
-            <TabsContent value="NOTIFICATIONS">
-              <NotificationPreferencesSection
-                key={data.notificationPreferences.updatedAtIso}
-                prefs={data.notificationPreferences}
-                onSaved={() =>
-                  handleSavedSuccess(
-                    "Demo Notification Preferences Saved",
-                    "Saved preference toggles for this browser session (no external messages sent).",
-                  )
-                }
-              />
-            </TabsContent>
+                {allowOrg && data.notificationPreferences ? (
+                  <TabsContent value="NOTIFICATIONS">
+                    <NotificationPreferencesSection
+                      key={data.notificationPreferences.updatedAtIso}
+                      prefs={data.notificationPreferences}
+                      onSaved={() =>
+                        handleSavedSuccess(
+                          "Demo Notification Preferences Saved",
+                          "Saved preference toggles for this browser session (no external messages sent).",
+                        )
+                      }
+                    />
+                  </TabsContent>
+                ) : null}
 
-            <TabsContent value="ACCOUNT">
-              <AccountSecuritySection
-                session={session}
-                properties={properties}
-              />
-            </TabsContent>
-          </Tabs>
+                <TabsContent value="ACCOUNT">
+                  <AccountSecuritySection
+                    session={session}
+                    properties={properties}
+                  />
+                </TabsContent>
+              </Tabs>
+            );
+          })()}
 
           {/* Settings Change History / Audit Trail */}
           <SettingsAuditSection auditHistory={data.auditHistory} />

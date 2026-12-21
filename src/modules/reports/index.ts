@@ -11,6 +11,7 @@ export {
 } from "@/lib/validations/reports";
 export { reportsService } from "@/mock/services/portal-services";
 export type {
+  ExportOwnerReportCsvInput,
   OccupancyStatsDto,
   OwnerBookingsResidentsReportDto,
   OwnerDashboardSummaryDto,
@@ -24,11 +25,16 @@ export type {
   ReportBookingRowDto,
   ReportBookingTrendPointDto,
   ReportCategoryKey,
+  ReportCsvExportResultDto,
+  ReportExpenseRowDto,
   ReportInventoryCategoryPointDto,
+  ReportInventoryMovementRowDto,
   ReportInventoryReconciliationRowDto,
+  ReportMealAttendanceRowDto,
   ReportMealAttendanceTrendPointDto,
   ReportMealSlotAttendancePointDto,
   ReportPaymentModePointDto,
+  ReportPaymentRowDto,
   ReportPeriodKey,
   ReportResidentCategoryPointDto,
   ReportResidentRowDto,

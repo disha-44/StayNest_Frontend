@@ -23,6 +23,10 @@ import {
 } from "@/mock/data/public/property-details";
 import { MOCK_PUBLIC_AMENITIES } from "@/mock/data/public/public-amenities";
 import { MOCK_PROPERTY_REVIEWS } from "@/mock/data/public/property-reviews";
+import {
+  executeWithStoreRollback,
+  snapshotArrayStore,
+} from "@/mock/repositories/repository-utils";
 import type { ApiResponse } from "@/types/api";
 import type {
   CmsPropertySnapshotDto,
@@ -119,10 +123,11 @@ const INQUIRY_IN_FLIGHT_STORE = new Map<
 function stripPublicFeaturedOrg(
   base: PublicFeaturedPropertyDto,
 ): PublicFeaturedPropertyDto {
-  const { orgId: _stripped, ...clean } = base as PublicFeaturedPropertyDto & {
-    orgId?: unknown;
+  const copy = {
+    ...(base as PublicFeaturedPropertyDto & { orgId?: unknown }),
   };
-  return clean;
+  delete copy.orgId;
+  return copy;
 }
 
 function resolveCmsPublishedProperty(base: PublicFeaturedPropertyDto): {
@@ -235,7 +240,7 @@ function resolveCmsPublishedProperty(base: PublicFeaturedPropertyDto): {
     startingMonthlyRent: minRent,
     amenityCodes: [...pub.profile.amenityCodes],
     isFeatured: pub.profile.isFeatured,
-  };
+  });
 
   const detailExtension: PropertyDetailExtension = {
     fullDescription: pub.profile.fullDescription,
@@ -597,26 +602,33 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
         value: loc,
       }));
 
-    const accommodationTypes = MOCK_MASTERS.filter(
-      (m) =>
-        m.orgId === "org_sunrise_01" &&
-        m.group === "ACCOMMODATION_TYPE" &&
-        m.isActive,
-    ).sort((a, b) => a.sortOrder - b.sortOrder);
+    const activeOrgIds = new Set(
+      runtimeOrganizations
+        .filter((o) => o.status === "ACTIVE")
+        .map((o) => o.id),
+    );
+    const collectPublicTaxonomy = (
+      group: "ACCOMMODATION_TYPE" | "ROOM_CATEGORY" | "COOLING_TYPE",
+    ) => {
+      const seen = new Map<string, (typeof MOCK_MASTERS)[number]>();
+      for (const m of MOCK_MASTERS) {
+        if (
+          activeOrgIds.has(m.orgId) &&
+          m.group === group &&
+          m.isActive &&
+          !seen.has(m.code)
+        ) {
+          seen.set(m.code, m);
+        }
+      }
+      return Array.from(seen.values()).sort((a, b) => a.sortOrder - b.sortOrder);
+    };
 
-    const sharingTypes = MOCK_MASTERS.filter(
-      (m) =>
-        m.orgId === "org_sunrise_01" &&
-        m.group === "ROOM_CATEGORY" &&
-        m.isActive,
-    ).sort((a, b) => a.sortOrder - b.sortOrder);
+    const accommodationTypes = collectPublicTaxonomy("ACCOMMODATION_TYPE");
 
-    const coolingTypes = MOCK_MASTERS.filter(
-      (m) =>
-        m.orgId === "org_sunrise_01" &&
-        m.group === "COOLING_TYPE" &&
-        m.isActive,
-    ).sort((a, b) => a.sortOrder - b.sortOrder);
+    const sharingTypes = collectPublicTaxonomy("ROOM_CATEGORY");
+
+    const coolingTypes = collectPublicTaxonomy("COOLING_TYPE");
 
     const amenities = MOCK_PUBLIC_AMENITIES.filter((a) => a.isActive).sort(
       (a, b) => a.sortOrder - b.sortOrder,
@@ -645,6 +657,9 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
     payload: PublicInquirySubmissionDto,
   ): Promise<ApiResponse<PublicInquiryReceiptDto>> {
     const fieldErrors: Record<string, string[]> = {};
+    if (!Object.prototype.hasOwnProperty.call(INQUIRY_RECEIPT_COPY, payload.mode)) {
+      fieldErrors.mode = ["Select a valid inquiry mode"];
+    }
     if (!payload.fullName.trim()) {
       fieldErrors.fullName = ["Full name is required"];
     }
@@ -793,26 +808,44 @@ export class MockPublicPropertyRepository implements IPublicPropertyRepository {
         isDemoMock: true,
       };
 
-      runtimePublicInquiries.unshift({
-        id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-        inquiryReferenceId: receipt.inquiryReferenceId,
-        orgId: erpProperty.orgId,
-        mode: payload.mode,
-        modeLabel: copy.typeLabel,
-        propertyId: matchedProperty.id,
-        propertySlug: matchedProperty.slug,
-        propertyName: resolved.featured.name,
-        roomCategoryId: requestedCatId || undefined,
-        roomCategoryName: receipt.roomCategoryName,
-        fullName: payload.fullName.trim(),
-        phone: payload.phone.trim(),
-        preferredMoveInDate: receipt.preferredDate,
-        notes: payload.notes?.trim() || undefined,
-        conversionStatus: "NEW",
-        createdAtIso: receipt.receivedAtIso,
-        isDemoMock: true,
-      });
-      persistRuntimeInquiries();
+      try {
+        executeWithStoreRollback(
+          [snapshotArrayStore(runtimePublicInquiries)],
+          () => {
+            runtimePublicInquiries.unshift({
+              id: `inq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+              inquiryReferenceId: receipt.inquiryReferenceId,
+              orgId: erpProperty.orgId,
+              mode: payload.mode,
+              modeLabel: copy.typeLabel,
+              propertyId: matchedProperty.id,
+              propertySlug: matchedProperty.slug,
+              propertyName: resolved.featured.name,
+              roomCategoryId: requestedCatId || "general",
+              roomCategoryName: receipt.roomCategoryName,
+              fullName: payload.fullName.trim(),
+              phone: payload.phone.trim(),
+              preferredMoveInDate: receipt.preferredDate,
+              notes: payload.notes?.trim() || undefined,
+              conversionStatus: "NEW",
+              createdAtIso: receipt.receivedAtIso,
+              isDemoMock: true,
+            });
+            persistRuntimeInquiries();
+          },
+        );
+      } catch (error) {
+        return {
+          success: false,
+          error: createApiErrorDetail(500, {
+            message:
+              error instanceof Error
+                ? error.message
+                : "Unable to record your inquiry right now. Please retry.",
+          }),
+          requestId: generateRequestId("INQ"),
+        };
+      }
 
       if (scopedDedupeKey) {
         INQUIRY_IDEMPOTENCY_STORE.set(scopedDedupeKey, receipt);

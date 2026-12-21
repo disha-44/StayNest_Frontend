@@ -46,8 +46,6 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatDateLabel, formatMoney } from "@/lib/utils/format";
 import {
-  buildCsvContent,
-  buildSafeReportFilename,
   REPORT_PERIOD_OPTIONS,
   reportsService,
   resolveReportDateRange,
@@ -55,17 +53,15 @@ import {
   type OwnerReportsWorkspaceDto,
   type ReportBookingRowDto,
   type ReportCategoryKey,
+  type ReportExpenseRowDto,
   type ReportInventoryReconciliationRowDto,
+  type ReportMealAttendanceRowDto,
+  type ReportPaymentRowDto,
   type ReportPeriodKey,
   type ReportResidentRowDto,
   type ReportRoomOccupancyRowDto,
   type ReportServiceRowDto,
 } from "@/modules/reports";
-import type {
-  OwnerExpenseRecordDto,
-  OwnerMealAttendanceDto,
-  OwnerPaymentRecordDto,
-} from "@/types/entities";
 
 const TABLE_PAGE_SIZE = 5;
 
@@ -171,240 +167,61 @@ function ReportsWorkspaceContent() {
     reloadToken,
   ]);
 
-  const handleExportCsv = () => {
-    if (!data) return;
-    const { property, period: pInfo } = data;
-    let headers: string[] = [];
-    let rows: Array<Array<string | number | boolean | null | undefined>> = [];
-    let slug = "report";
+  const [isExportingCsv, setIsExportingCsv] = React.useState(false);
 
-    if (category === "OCCUPANCY") {
-      slug = "occupancy-rooms";
-      headers = [
-        "Room No",
-        "Floor",
-        "Room Category",
-        "Sharing",
-        "Cooling",
-        "Listing Status",
-        "Total Beds",
-        "Occupied Beds",
-        "Available Beds",
-        "Held Beds",
-        "Blocked Beds",
-        "Occupancy %",
-        "Monthly Rent (INR)",
-      ];
-      rows = data.occupancy.roomRows.map((r) => [
-        r.roomNo,
-        r.floorLabel,
-        r.roomCategoryName,
-        r.sharingLabel,
-        r.coolingLabel,
-        r.listingStatus,
-        r.totalBeds,
-        r.occupiedBeds,
-        r.availableBeds,
-        r.heldBeds,
-        r.blockedBeds,
-        r.occupancyPercent,
-        r.monthlyRent,
-      ]);
-    } else if (category === "BOOKINGS_RESIDENTS") {
-      if (bookingsSubTab === "bookings") {
-        slug = "bookings";
-        headers = [
-          "Booking Reference",
-          "Guest Name",
-          "Room Category",
-          "Move-In Date",
-          "Expected Move-Out",
-          "Booking Status",
-          "Payment Status",
-          "Monthly Rent (INR)",
-          "Created Date",
-        ];
-        rows = data.bookingsResidents.bookingRows.map((b) => [
-          b.bookingReference,
-          b.guestName,
-          b.roomCategoryName,
-          b.moveInDate,
-          b.expectedMoveOutDate ?? "",
-          b.bookingStatus,
-          b.paymentStatus,
-          b.monthlyRent,
-          b.createdDate,
-        ]);
-      } else {
-        slug = "residents-snapshot";
-        // Strict privacy rule: NO phone, NO email, NO DOB, NO address, NO emergency contact
-        headers = [
-          "Resident Reference",
-          "Full Name",
-          "Origin",
-          "Room Category",
-          "Assigned Room",
-          "Move-In Date",
-          "Expected Move-Out",
-          "Status",
-          "Source Booking",
-        ];
-        rows = data.bookingsResidents.residentRows.map((r) => [
-          r.residentReference,
-          r.fullName,
-          r.origin,
-          r.roomCategoryName,
-          r.assignedRoomNo ?? "Unassigned",
-          r.moveInDate,
-          r.expectedMoveOutDate ?? "",
-          r.residentStatus,
-          r.sourceBookingReference ?? "",
-        ]);
-      }
-    } else if (category === "INCOME_EXPENSES") {
-      if (data.incomeExpenses.isRestricted) {
-        return;
-      }
-      if (financeSubTab === "payments") {
-        slug = "payments-collected";
-        headers = [
-          "Receipt Ref",
-          "Payment Date",
-          "Payer Name",
-          "Category",
-          "Payment Mode",
-          "Amount (INR)",
-          "Recorded Status",
-          "Linked Booking",
-        ];
-        rows = data.incomeExpenses.paymentRows.map((pay) => [
-          pay.paymentReference,
-          pay.paymentDate,
-          pay.payerName,
-          pay.categoryLabel,
-          pay.paymentModeLabel,
-          pay.amount,
-          pay.recordedStatus,
-          pay.bookingReference ?? "",
-        ]);
-      } else {
-        slug = "expenses";
-        headers = [
-          "Expense Ref",
-          "Expense Date",
-          "Description",
-          "Category",
-          "Status",
-          "Payment Mode",
-          "Amount (INR)",
-        ];
-        rows = data.incomeExpenses.expenseRows.map((exp) => [
-          exp.expenseReference,
-          exp.expenseDate,
-          exp.description,
-          exp.categoryLabel,
-          exp.expenseStatus,
-          exp.paymentModeLabel ?? "",
-          exp.amount,
-        ]);
-      }
-    } else if (category === "INVENTORY") {
-      slug = "inventory-reconciliation";
-      headers = [
-        "SKU",
-        "Item Name",
-        "Category",
-        "Unit",
-        "Current Stock",
-        "Ledger Sum",
-        "Reconciled",
-        "Reorder Level",
-        "Stock Status",
-      ];
-      rows = data.inventory.reconciliationRows.map((it) => [
-        it.sku,
-        it.name,
-        it.categoryLabel,
-        it.unitLabel,
-        it.currentStock,
-        it.ledgerSum,
-        it.isReconciled ? "YES" : "MISMATCH",
-        it.reorderLevel,
-        it.stockStatus,
-      ]);
-    } else if (category === "SERVICES") {
-      slug = "service-requests";
-      headers = [
-        "SR Reference",
-        "Title",
-        "Category",
-        "Priority",
-        "Status",
-        "Reported Date",
-        "Target Date",
-        "Overdue",
-        "Room",
-        "Resident Name",
-        "Assigned Staff",
-      ];
-      rows = data.services.requestRows.map((sr) => [
-        sr.requestReference,
-        sr.title,
-        sr.categoryLabel,
-        sr.priority,
-        sr.status,
-        sr.reportedDate,
-        sr.targetResolutionDate ?? "",
-        sr.isOverdue ? "YES" : "NO",
-        sr.roomNo ?? "Common area",
-        sr.residentName ?? "Property-level",
-        sr.assignedStaffName ?? "Unassigned",
-      ]);
-    } else if (category === "MEALS") {
-      if (!data.meals.mealsServiceEnabled) {
+  const isActiveCategoryRestricted = React.useMemo(() => {
+    if (!data) return false;
+    if (category === "OCCUPANCY") return Boolean(data.occupancy.isRestricted);
+    if (category === "BOOKINGS_RESIDENTS") {
+      if (data.bookingsResidents.isRestricted) return true;
+      return bookingsSubTab === "residents"
+        ? Boolean(data.bookingsResidents.residentsRestricted)
+        : Boolean(data.bookingsResidents.bookingsRestricted);
+    }
+    if (category === "INCOME_EXPENSES") {
+      return Boolean(data.incomeExpenses.isRestricted);
+    }
+    if (category === "INVENTORY") return Boolean(data.inventory.isRestricted);
+    if (category === "SERVICES") return Boolean(data.services.isRestricted);
+    if (category === "MEALS") {
+      return Boolean(data.meals.isRestricted) || !data.meals.mealsServiceEnabled;
+    }
+    return false;
+  }, [data, category, bookingsSubTab]);
+
+  const handleExportCsv = async () => {
+    if (!data || isExportingCsv) return;
+    if (category === "INCOME_EXPENSES" && data.incomeExpenses.isRestricted) {
+      return;
+    }
+    setIsExportingCsv(true);
+    try {
+      const res = await reportsService.exportOwnerReportCsv({
+        propertyId: selectedPropertyId,
+        period,
+        customDateFrom: period === "CUSTOM" ? customDateFrom : undefined,
+        customDateTo: period === "CUSTOM" ? customDateTo : undefined,
+        category,
+        bookingsSubTab,
+        financeSubTab,
+      });
+      if (!res.success) {
         notify({
           variant: "warning",
-          title: "Meal service inactive",
-          description: `Dining catering is currently disabled for ${property.name}.`,
+          title: "CSV export unavailable",
+          description: res.error.message,
         });
         return;
       }
-      slug = "meal-attendance";
-      headers = [
-        "Attendance Ref",
-        "Date",
-        "Meal Slot",
-        "Resident Ref",
-        "Resident Name",
-        "Room",
-        "Status",
-        "Plan Linked",
-      ];
-      rows = data.meals.attendanceRows.map((att) => [
-        att.attendanceReference,
-        att.attendanceDate,
-        att.slotLabel,
-        att.residentReference,
-        att.residentName,
-        att.assignedRoomNo ?? "",
-        att.status,
-        att.subscriptionId ? "Active subscriber" : "Non-subscriber",
-      ]);
+      triggerCsvDownload(res.data.filename, res.data.csvContent);
+      notify({
+        variant: "success",
+        title: "CSV Report Exported",
+        description: `Downloaded ${res.data.filename} (${res.data.rowCount} rows, privacy-safe fields only).`,
+      });
+    } finally {
+      setIsExportingCsv(false);
     }
-
-    const csv = buildCsvContent(headers, rows);
-    const filename = buildSafeReportFilename(
-      slug,
-      property.code,
-      pInfo.fromDate,
-      pInfo.toDate,
-    );
-    triggerCsvDownload(filename, csv);
-    notify({
-      variant: "success",
-      title: "CSV Report Exported",
-      description: `Downloaded ${filename} (${rows.length} rows, privacy-safe fields only).`,
-    });
   };
 
   // Column definitions (privacy-safe, read-only)
@@ -558,7 +375,7 @@ function ReportsWorkspaceContent() {
     },
   ];
 
-  const paymentColumns: DataTableColumn<OwnerPaymentRecordDto>[] = [
+  const paymentColumns: DataTableColumn<ReportPaymentRowDto>[] = [
     {
       key: "ref",
       header: "Receipt",
@@ -606,7 +423,7 @@ function ReportsWorkspaceContent() {
     },
   ];
 
-  const expenseColumns: DataTableColumn<OwnerExpenseRecordDto>[] = [
+  const expenseColumns: DataTableColumn<ReportExpenseRowDto>[] = [
     {
       key: "ref",
       header: "Expense",
@@ -756,7 +573,7 @@ function ReportsWorkspaceContent() {
     },
   ];
 
-  const attendanceColumns: DataTableColumn<OwnerMealAttendanceDto>[] = [
+  const attendanceColumns: DataTableColumn<ReportMealAttendanceRowDto>[] = [
     {
       key: "att",
       header: "Attendance Log",
@@ -790,7 +607,7 @@ function ReportsWorkspaceContent() {
       header: "Subscription Link",
       renderCell: (a) => (
         <span className="text-xs text-[#5B6074]">
-          {a.subscriptionId ? "Active subscriber" : "Non-subscriber"}
+          {a.isSubscribed ? "Active subscriber" : "Non-subscriber"}
         </span>
       ),
     },
@@ -857,10 +674,10 @@ function ReportsWorkspaceContent() {
             disabled={
               !data ||
               !clientRangeCheck.ok ||
-              (category === "INCOME_EXPENSES" &&
-                Boolean(data.incomeExpenses.isRestricted))
+              isExportingCsv ||
+              isActiveCategoryRestricted
             }
-            onClick={handleExportCsv}
+            onClick={() => void handleExportCsv()}
           >
             <Download className="mr-1.5 h-3.5 w-3.5" />
             Export CSV
@@ -1010,6 +827,20 @@ function ReportsWorkspaceContent() {
           {/* 1. OCCUPANCY & ROOMS                                            */}
           {/* ============================================================== */}
           <TabsContent value="OCCUPANCY" className="space-y-5">
+            {data.occupancy.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{data.occupancy.scopeLabel}</p>
+                    <p className="text-xs text-amber-900">
+                      {data.occupancy.restrictedReason ?? data.occupancy.snapshotNote}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-3.5 text-xs text-indigo-950">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#4138C2]" />
               <p>
@@ -1166,12 +997,30 @@ function ReportsWorkspaceContent() {
               </div>
               <Pagination meta={roomPage.meta} onPageChange={setTablePage} />
             </div>
+              </>
+            )}
           </TabsContent>
 
           {/* ============================================================== */}
           {/* 2. BOOKINGS & RESIDENTS                                         */}
           {/* ============================================================== */}
           <TabsContent value="BOOKINGS_RESIDENTS" className="space-y-5">
+            {data.bookingsResidents.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      Bookings &amp; Residents Report — Restricted
+                    </p>
+                    <p className="text-xs text-amber-900">
+                      {data.bookingsResidents.restrictedReason}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-3.5 text-xs text-indigo-950">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#4138C2]" />
               <p>
@@ -1401,6 +1250,8 @@ function ReportsWorkspaceContent() {
                   onPageChange={setTablePage}
                 />
               </div>
+            )}
+              </>
             )}
           </TabsContent>
 
@@ -1632,6 +1483,23 @@ function ReportsWorkspaceContent() {
           {/* 4. INVENTORY                                                    */}
           {/* ============================================================== */}
           <TabsContent value="INVENTORY" className="space-y-5">
+            {data.inventory.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">
+                      {data.inventory.movementsScopeLabel}
+                    </p>
+                    <p className="text-xs text-amber-900">
+                      {data.inventory.restrictedReason ??
+                        data.inventory.stockSnapshotNote}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-3.5 text-xs text-indigo-950">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#4138C2]" />
               <p>{data.inventory.stockSnapshotNote}</p>
@@ -1698,12 +1566,16 @@ function ReportsWorkspaceContent() {
                 </CardHeader>
                 <CardContent className="pb-3.5">
                   <p className="font-heading text-2xl font-bold text-[#191B32]">
-                    {data.inventory.costedStockValue !== null
-                      ? formatMoney(data.inventory.costedStockValue)
-                      : "N/A"}
+                    {data.inventory.hasCostAccess === false
+                      ? "Restricted"
+                      : data.inventory.costedStockValue !== null
+                        ? formatMoney(data.inventory.costedStockValue)
+                        : "N/A"}
                   </p>
                   <p className="text-xs text-[#5B6074]">
-                    Separate from Finance expenses
+                    {data.inventory.hasCostAccess === false
+                      ? "Requires finance/management access"
+                      : "Separate from Finance expenses"}
                   </p>
                 </CardContent>
               </Card>
@@ -1758,12 +1630,28 @@ function ReportsWorkspaceContent() {
               </div>
               <Pagination meta={invPage.meta} onPageChange={setTablePage} />
             </div>
+              </>
+            )}
           </TabsContent>
 
           {/* ============================================================== */}
           {/* 5. SERVICES & MAINTENANCE                                       */}
           {/* ============================================================== */}
           <TabsContent value="SERVICES" className="space-y-5">
+            {data.services.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{data.services.scopeLabel}</p>
+                    <p className="text-xs text-amber-900">
+                      {data.services.restrictedReason}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : (
+              <>
             <div className="flex items-start gap-2.5 rounded-2xl border border-indigo-100 bg-indigo-50/70 p-3.5 text-xs text-indigo-950">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#4138C2]" />
               <p>
@@ -1917,13 +1805,27 @@ function ReportsWorkspaceContent() {
                 <Pagination meta={srvPage.meta} onPageChange={setTablePage} />
               </div>
             )}
+              </>
+            )}
           </TabsContent>
 
           {/* ============================================================== */}
           {/* 6. MEALS & DINING                                               */}
           {/* ============================================================== */}
           <TabsContent value="MEALS" className="space-y-5">
-            {!data.meals.mealsServiceEnabled ? (
+            {data.meals.isRestricted ? (
+              <Card className="border-amber-200 bg-amber-50/70">
+                <CardContent className="flex items-start gap-3 pt-5 text-sm text-amber-950">
+                  <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">{data.meals.scopeLabel}</p>
+                    <p className="text-xs text-amber-900">
+                      {data.meals.restrictedReason}
+                    </p>
+                  </div>
+                </CardContent>
+              </Card>
+            ) : !data.meals.mealsServiceEnabled ? (
               <Card className="border-[#E4E3EA]">
                 <CardContent className="flex flex-col items-center justify-center py-12 text-center">
                   <Utensils className="h-8 w-8 text-[#5B6074]" />

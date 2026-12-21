@@ -113,69 +113,78 @@ export default function StaffPortalPage() {
       {/* Today's Assignments */}
       <section id="assignments" className="space-y-3">
         <h2 className="text-xl font-bold text-foreground">Assigned tasks</h2>
-        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {summary.assignments.map((task) => {
-            const pct =
-              task.checklistTotal > 0
-                ? Math.round((task.checklistDone / task.checklistTotal) * 100)
-                : 0;
-            return (
-              <Card key={task.id}>
-                <CardHeader className="flex flex-row items-start justify-between gap-2 pb-3">
-                  <div>
-                    <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      {task.taskType} · {task.dueTime}
-                    </p>
-                    <CardTitle className="mt-1.5">{task.title}</CardTitle>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {task.locationLabel}
-                    </p>
-                  </div>
-                  <StatusBadge status={task.status} />
-                </CardHeader>
+        {summary.assignments.length === 0 ? (
+          <Card>
+            <CardContent className="py-8 text-center text-sm text-muted-foreground">
+              No operational tasks are currently assigned to your role for{" "}
+              {summary.propertyName}.
+            </CardContent>
+          </Card>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {summary.assignments.map((task) => {
+              const pct =
+                task.checklistTotal > 0
+                  ? Math.round((task.checklistDone / task.checklistTotal) * 100)
+                  : 0;
+              return (
+                <Card key={task.id}>
+                  <CardHeader className="flex flex-row items-start justify-between gap-2 pb-3">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
+                        {task.taskType} · {task.dueTime}
+                      </p>
+                      <CardTitle className="mt-1.5">{task.title}</CardTitle>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {task.locationLabel}
+                      </p>
+                    </div>
+                    <StatusBadge status={task.status} />
+                  </CardHeader>
 
-                <CardContent className="space-y-4">
-                  <div>
-                    <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span>Checklist progress</span>
-                      <span className="staynest-money font-semibold text-foreground">
-                        {task.checklistDone}/{task.checklistTotal}
-                      </span>
+                  <CardContent className="space-y-4">
+                    <div>
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span>Checklist progress</span>
+                        <span className="staynest-money font-semibold text-foreground">
+                          {task.checklistDone}/{task.checklistTotal}
+                        </span>
+                      </div>
+                      <div className="mt-2 h-2 overflow-hidden rounded-full bg-muted">
+                        <div
+                          className="h-full rounded-full bg-primary"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
                     </div>
-                    <div className="mt-2 h-2 overflow-hidden rounded-full bg-muted">
-                      <div
-                        className="h-full rounded-full bg-primary"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
 
-                  {task.status === "COMPLETED" ? (
-                    <div className="flex items-center gap-2 text-xs font-semibold text-success">
-                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                      Verified complete
-                    </div>
-                  ) : (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      className="w-full"
-                      onClick={() =>
-                        notify({
-                          title: "Task workflow queued for Phase 07",
-                          description: `${task.title} checklist UI will connect in operations phase.`,
-                        })
-                      }
-                    >
-                      <Clock className="h-4 w-4" aria-hidden="true" />
-                      Open checklist
-                    </Button>
-                  )}
-                </CardContent>
-              </Card>
-            );
-          })}
-        </div>
+                    {task.status === "COMPLETED" ? (
+                      <div className="flex items-center gap-2 text-xs font-semibold text-success">
+                        <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                        Verified complete
+                      </div>
+                    ) : (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="w-full"
+                        onClick={() =>
+                          notify({
+                            title: "Task workflow queued for Phase 07",
+                            description: `${task.title} checklist UI will connect in operations phase.`,
+                          })
+                        }
+                      >
+                        <Clock className="h-4 w-4" aria-hidden="true" />
+                        Open checklist
+                      </Button>
+                    )}
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );
